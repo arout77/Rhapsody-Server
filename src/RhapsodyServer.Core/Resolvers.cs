@@ -78,15 +78,23 @@ public static class MariaDbResolver
 
     static readonly Regex Rx = new(@"href=""mariadb-(?<v>\d+\.\d+\.\d+)/""", RegexOptions.IgnoreCase);
 
-    public static IReadOnlyList<Package> FromArchiveListing(string html) =>
+    public static IReadOnlyList<Package> FromArchiveListing(string html, bool? windows = null) =>
         Rx.Matches(html).Select(m => m.Groups["v"].Value).Distinct()
             .Where(v => LtsSeries.Contains(VersionUtil.Series(v)))
             .GroupBy(VersionUtil.Series)
             .Select(g => g.OrderByDescending(v => v, VersionUtil.Comparer).First())
-            .Select(v => Catalog.Versioned("mariadb", VersionUtil.Series(v), v,
-                $"https://archive.mariadb.org/mariadb-{v}/winx64-packages/mariadb-{v}-winx64.zip"))
+            .Select(v => ForVersion(v, windows ?? Platform.IsWindows))
             .OrderByDescending(p => p.Series, VersionUtil.Comparer)
             .ToList();
+
+    static Package ForVersion(string v, bool windows)
+    {
+        var shape = Catalog.ShapesFor(windows)["mariadb"];
+        return windows
+            ? new Package("mariadb", shape.Name, VersionUtil.Series(v), v,
+                $"https://archive.mariadb.org/mariadb-{v}/winx64-packages/mariadb-{v}-winx64.zip", PackageKind.Zip, shape.Exe, null, shape.InnerRoot)
+            : new Package("mariadb", shape.Name, VersionUtil.Series(v), v, LinuxComponents.MariaDbUrl(v), PackageKind.TarGz, shape.Exe, null, shape.InnerRoot);
+    }
 }
 
 public static class PackageSources

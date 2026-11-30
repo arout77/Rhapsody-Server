@@ -4,6 +4,19 @@ public static class Util
 {
     /// <summary>nginx/Apache want forward slashes even on Windows.</summary>
     public static string Fwd(string path) => path.Replace('\\', '/');
+
+    /// <summary>
+    /// File.Exists says true for a symlink whose target is gone (a Linux package that was uninstalled). This follows the link.
+    /// </summary>
+    public static bool RealFile(string path)
+    {
+        if (!File.Exists(path)) return false;
+        try { return new FileInfo(path).LinkTarget == null || (new FileInfo(path).ResolveLinkTarget(true)?.Exists ?? false); }
+        catch (IOException) { return false; }
+    }
+
+    /// <summary>"mariadb" becomes "mariadb.exe" on Windows and stays as it is elsewhere.</summary>
+    public static string Exe(string name, bool? windows = null) => (windows ?? Platform.IsWindows) ? name + ".exe" : name;
 }
 
 public sealed class ServerPaths
@@ -21,7 +34,7 @@ public sealed class ServerPaths
     {
         Root = root
             ?? Environment.GetEnvironmentVariable("RHAPSODY_SERVER_HOME")
-            ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "RhapsodyServer");
+            ?? Platform.DefaultHome();
     }
 
     public void EnsureCreated()

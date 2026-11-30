@@ -67,6 +67,51 @@ public sealed class DpapiProtector : ISecretProtector
 }
 
 /// <summary>
+/// Linux and macOS: AES-GCM with a random key kept in a file only this user can read (mode 0600), next to the keys file.
+/// That keeps the keys out of anything people copy or paste and stops another account reading them; like DPAPI, it does
+/// not stop a program running as the same user.
+/// </summary>
+public sealed class FileSecretProtector : ISecretProtector
+{
+    readonly string _keyFile;
+    public FileSecretProtector(string keyFile) => _keyFile = keyFile;
+
+    byte[] Key()
+    {
+        if (File.Exists(_keyFile))
+        {
+            var k = Convert.FromBase64String(File.ReadAllText(_keyFile).Trim());
+            if (k.Length == 32) return k;
+        }
+        var fresh = System.Security.Cryptography.RandomNumberGenerator.GetBytes(32);
+        Directory.CreateDirectory(Path.GetDirectoryName(_keyFile)!);
+        var opts = new FileStreamOptions { Mode = FileMode.Create, Access = FileAccess.Write };
+        if (!OperatingSystem.IsWindows()) opts.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;   // never readable by others, not even for a moment
+        using (var fs = new FileStream(_keyFile, opts)) fs.Write(Encoding.ASCII.GetBytes(Convert.ToBase64String(fresh)));
+        return fresh;
+    }
+
+    public byte[] Protect(byte[] plain)
+    {
+        var nonce = System.Security.Cryptography.RandomNumberGenerator.GetBytes(12);
+        var cipher = new byte[plain.Length]; var tag = new byte[16];
+        using (var aes = new System.Security.Cryptography.AesGcm(Key(), 16)) aes.Encrypt(nonce, plain, cipher, tag, Entropy);
+        return nonce.Concat(tag).Concat(cipher).ToArray();
+    }
+
+    public byte[] Unprotect(byte[] protectedBytes)
+    {
+        if (protectedBytes.Length < 28) throw new System.Security.Cryptography.CryptographicException("The saved key is damaged.");
+        var nonce = protectedBytes[..12]; var tag = protectedBytes[12..28]; var cipher = protectedBytes[28..];
+        var plain = new byte[cipher.Length];
+        using (var aes = new System.Security.Cryptography.AesGcm(Key(), 16)) aes.Decrypt(nonce, cipher, tag, plain, Entropy);
+        return plain;
+    }
+
+    static readonly byte[] Entropy = Encoding.UTF8.GetBytes("RhapsodyServer.AiKeys.v1");
+}
+
+/// <summary>
 /// API keys, kept apart from settings.json (which people copy, diff and paste into bug reports) and encrypted.
 /// Each key is stored together with the endpoint it was issued for and is only ever handed back for that same
 /// endpoint, so editing a provider's URL can never send one company's key to another company's server.
@@ -82,7 +127,7 @@ public sealed class AiKeyStore
     public AiKeyStore(string path, ISecretProtector? protector = null)
     {
         _path = path;
-        _protector = protector ?? new DpapiProtector();
+        _protector = protector ?? (OperatingSystem.IsWindows() ? new DpapiProtector() : new FileSecretProtector(Path.ChangeExtension(path, ".key")));
     }
 
     Dictionary<string, Entry> Read()

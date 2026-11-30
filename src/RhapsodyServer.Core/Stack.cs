@@ -11,7 +11,7 @@ namespace RhapsodyServer.Core;
 ///  - config files are regenerated from settings.json, never parsed back
 ///  - components come from the bundle shipped with the app first, the network second
 /// </summary>
-public sealed class Stack : IDisposable
+public sealed partial class Stack : IDisposable
 {
     public static readonly Regex NameRx = new("^[a-z0-9]([a-z0-9-]{0,40}[a-z0-9])?$");
     static readonly string[] Reserved = { "phpmyadmin", "mail", "localhost" };
@@ -67,7 +67,11 @@ public sealed class Stack : IDisposable
         }
     }
 
-    public void Save() { lock (_saveLock) SettingsStore.Save(Paths.SettingsFile, Settings); }
+    public void Save()
+    {
+        lock (_saveLock) SettingsStore.Save(Paths.SettingsFile, Settings);
+        RefreshShims();
+    }
 
     /// <summary>One long operation at a time, shared by the tray and the dashboard so they can't trip over each other.</summary>
     public async Task RunExclusiveAsync(string title, Func<Task> work)
@@ -82,6 +86,17 @@ public sealed class Stack : IDisposable
 
     // ------------------------------------------------------------ naming / paths
     public string WebServerId => Settings.WebServer == WebServerKind.Nginx ? "nginx" : "apache";
+    public static readonly string[] WebServerIds = { "nginx", "apache" };
+
+    /// <summary>The web server that serves this site: its pin if it has one, else the default.</summary>
+    public string ServerOf(Site s) => s.Server is "nginx" or "apache" ? s.Server : WebServerId;
+
+    /// <summary>The second web server that has to run behind the default one because a site is pinned to it. Null when none is.</summary>
+    public string? BackServerId =>
+        Settings.Sites.Any(s => ServerOf(s) != WebServerId) ? (WebServerId == "nginx" ? "apache" : "nginx") : null;
+
+    public bool IsBackServer(string id) => id == BackServerId;
+    bool WebUp => WebServerIds.Any(i => Supervisor.Get(i)?.State is ServiceState.Running or ServiceState.Starting);
     public string Domain(string name) => $"{name}.{Settings.Tld}";
     string LogOf(string id) => Path.Combine(Paths.Logs, id + ".log");
     string CertOf(string domain) => Path.Combine(Paths.Certs, domain + ".pem");
@@ -91,8 +106,10 @@ public sealed class Stack : IDisposable
         Settings.Sites.Select(s => s.Php).Append(Settings.DefaultPhp).Distinct();
 
     public string PhpDir(string branch) => Paths.ComponentDir("php", branch);
-    public string PhpExe(string branch) => Path.Combine(PhpDir(branch), "php.exe");
-    public string MariaDbCli() => Path.Combine(Installer.DirOf(ActivePkg("mariadb")), "bin", "mariadb.exe");
+    public string PhpExe(string branch) => Path.Combine(PhpDir(branch), Util.Exe("php"));
+    /// <summary>The program that serves PHP over FastCGI: php-cgi on Windows, PHP-FPM on Linux.</summary>
+    public string PhpServerExe(string branch) => Path.Combine(PhpDir(branch), Platform.IsWindows ? "php-cgi.exe" : "php-fpm");
+    public string MariaDbCli() => Path.Combine(Installer.DirOf(ActivePkg("mariadb")), "bin", Util.Exe("mariadb"));
 
     public IReadOnlyDictionary<string, string> PhpEnv(string branch, bool forComposer = false)
     {
@@ -101,6 +118,8 @@ public sealed class Stack : IDisposable
             ["PHPRC"] = Path.Combine(Paths.Etc, "php", branch),
             ["PHP_FCGI_MAX_REQUESTS"] = "0"   // php-cgi's default of 500 makes the worker quit and look like a crash
         };
+        // The distro's PHP also reads its own conf.d folder, which would load every extension a second time. Empty = read nothing extra.
+        if (!Platform.IsWindows) env["PHP_INI_SCAN_DIR"] = "";
         if (forComposer)
         {
             env["COMPOSER_HOME"] = Path.Combine(Paths.Data, "composer");
@@ -116,7 +135,8 @@ public sealed class Stack : IDisposable
         {
             var d = Domain(s.Name);
             var doc = string.IsNullOrEmpty(s.PublicDir) ? s.Root : Path.Combine(s.Root, s.PublicDir);
-            list.Add(new SiteSpec(d, doc, null, s.Php, s.Https, CertOf(d), KeyOf(d)));
+            list.Add(new SiteSpec(d, doc, null, s.Php, s.Https, CertOf(d), KeyOf(d), ServerOf(s) != WebServerId ? Settings.WebBackPort : 0,
+                IsShared(s.Name) ? Settings.SharePorts.GetValueOrDefault(s.Name) : 0));
         }
         var pma = Domain("phpmyadmin");
         list.Add(new SiteSpec(pma, Installer.DirOf(Catalog.PhpMyAdmin), null, Settings.DefaultPhp, true, CertOf(pma), KeyOf(pma)));
@@ -127,6 +147,59 @@ public sealed class Stack : IDisposable
 
     public IEnumerable<string> AllDomains() => BuildSiteSpecs().Select(s => s.Domain);
 
+    // --------------------------------------------------------- opening sites from a phone (same network)
+    public bool IsShared(string siteName) =>
+        Settings.SharedSites.Contains(siteName, StringComparer.OrdinalIgnoreCase) && Settings.SharePorts.ContainsKey(siteName);
+
+    /// <summary>The port a site is (or would be) shared on: the one it was given before, otherwise the next free one in the shared range.</summary>
+    int AssignSharePort(string siteName)
+    {
+        if (Settings.SharePorts.TryGetValue(siteName, out var have)) return have;
+        var taken = new HashSet<int>(Settings.SharePorts.Values) { Settings.HttpPort, Settings.HttpsPort, Settings.WebBackPort, Settings.UiPort, Settings.ProbePort,
+            Settings.MariaDbPort, Settings.MariaDbInternalPort, Settings.RedisPort, Settings.SmtpPort, Settings.MailUiPort };
+        for (var port = Settings.SharePortStart; port < Settings.SharePortStart + LanShare.PortCount; port++)
+            if (!taken.Contains(port) && !PortProbe.IsListening(port)) { Settings.SharePorts[siteName] = port; return port; }
+        throw new InvalidOperationException($"No free port left in {Settings.SharePortStart}-{Settings.SharePortStart + LanShare.PortCount - 1} for another shared site.");
+    }
+
+    /// <summary>
+    /// Turns "open this site from my phone" on or off. On: the site gets its own network port, the firewall is opened for the local network
+    /// (Windows, one administrator prompt, once), and the web server restarts to listen there. Returns notes for the person.
+    /// </summary>
+    public async Task<IReadOnlyList<string>> SetSiteSharedAsync(string siteName, bool on, IProgress<string>? p = null, CancellationToken ct = default)
+    {
+        var site = Settings.Sites.FirstOrDefault(x => x.Name.Equals(siteName, StringComparison.OrdinalIgnoreCase))
+            ?? throw new ArgumentException($"There is no site called \"{siteName}\".");
+        var notes = new List<string>();
+        Settings.SharedSites.RemoveAll(x => x.Equals(site.Name, StringComparison.OrdinalIgnoreCase));
+        if (on)
+        {
+            AssignSharePort(site.Name);
+            Settings.SharedSites.Add(site.Name);
+            if (Settings.SharePasswordOn && string.IsNullOrEmpty(Settings.SharePassword)) Settings.SharePassword = LanShare.NewPassword();
+            if (Platform.IsWindows && !Settings.ShareFirewallDone)
+            {
+                p?.Report("Letting your local network reach the shared ports (Windows will ask for permission once)...");
+                try { await Platform.RunElevatedAsync(LanShare.FirewallCommand(Settings.SharePortStart)); Settings.ShareFirewallDone = true; }
+                catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception or IOException)
+                { notes.Add("The firewall rule wasn't added, so your phone may not get through. Windows may ask once when the web server first starts; allow it for private networks."); }
+            }
+            if (LanShare.BestAddress() == null) notes.Add("This computer doesn't seem to be on a home or office network right now, so there's no address to open from a phone yet.");
+        }
+        Save();
+        await ApplyAsync(p, ct);
+        return notes;
+    }
+
+    /// <summary>Asks for a user name and password on shared sites (or stops asking). The password is made the first time.</summary>
+    public async Task SetSharePasswordAsync(bool on, IProgress<string>? p = null, CancellationToken ct = default)
+    {
+        Settings.SharePasswordOn = on;
+        if (on && string.IsNullOrEmpty(Settings.SharePassword)) Settings.SharePassword = LanShare.NewPassword();
+        Save();
+        await ApplyAsync(p, ct);
+    }
+
     // --------------------------------------------------------- versioned packages
     public IReadOnlyList<string> InstalledSeries(string id)
     {
@@ -134,14 +207,14 @@ public sealed class Stack : IDisposable
         if (!Directory.Exists(root)) return Array.Empty<string>();
         var exe = Catalog.Shapes[id].Exe;
         return Directory.GetDirectories(root)
-            .Where(d => File.Exists(Path.Combine(d, exe)))
+            .Where(d => Util.RealFile(Path.Combine(d, exe)))
             .Select(d => Path.GetFileName(d)!)
             .OrderByDescending(x => x, VersionUtil.Comparer)
             .ToList();
     }
 
     public bool IsSeriesInstalled(string id, string series) =>
-        File.Exists(Path.Combine(Paths.ComponentDir(id, series), Catalog.Shapes[id].Exe));
+        Util.RealFile(Path.Combine(Paths.ComponentDir(id, series), Catalog.Shapes[id].Exe));
 
     /// <summary>The series that will actually run: the chosen one if installed, otherwise the newest installed. Null if none.</summary>
     public string? EffectiveActive(string id)
@@ -166,7 +239,9 @@ public sealed class Stack : IDisposable
     }
 
     public async Task<IReadOnlyList<Package>> AvailableAsync(string id, CancellationToken ct = default) =>
-        await PackageSources.ListAsync(Installer.Http, id, ct);
+        !Platform.IsWindows && id != "mariadb"
+            ? await SystemPackagesAsync(id, ct)       // Linux: what the distro has installed, no network
+            : await PackageSources.ListAsync(Installer.Http, id, ct);
 
     /// <summary>Bundle first (works offline), then the newest the network offers.</summary>
     async Task<Package> ResolveLatestAsync(string id, CancellationToken ct)
@@ -180,7 +255,7 @@ public sealed class Stack : IDisposable
 
         var list = await AvailableAsync(id, ct);
         return PackageSources.Latest(id, list)
-            ?? throw new InvalidOperationException($"No {Catalog.Shapes[id].Name} download was found.");
+            ?? throw new InvalidOperationException(Platform.IsWindows ? $"No {Catalog.Shapes[id].Name} download was found." : MissingSystemMessage(id, null));
     }
 
     /// <param name="preferBundle">true: use the copy that ships with the app when there is one (no download). false: ask the vendor for the newest first.</param>
@@ -195,7 +270,7 @@ public sealed class Stack : IDisposable
         }
         catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException && bundled != null) { /* offline: fall back */ }
         if (bundled != null) return Installer.Bundle!.ToPackage(bundled);
-        throw new InvalidOperationException($"{Catalog.Shapes[id].Name} {series} isn't bundled and wasn't found online.");
+        throw new InvalidOperationException(Platform.IsWindows ? $"{Catalog.Shapes[id].Name} {series} isn't bundled and wasn't found online." : MissingSystemMessage(id, series));
     }
 
     async Task InstallPackageAsync(Package pkg, IProgress<string>? p, CancellationToken ct)
@@ -263,10 +338,24 @@ public sealed class Stack : IDisposable
         var available = PhpExtensions.Discover(PhpDir(branch), branch);
         var on = PhpExtensions.Effective(Settings.PhpExtensions.GetValueOrDefault(branch), branch, available);
         var opcacheOn = on.Contains("opcache");
-        var dll = File.Exists(Path.Combine(PhpDir(branch), "ext", "php_opcache.dll"));
+        var dll = File.Exists(Path.Combine(PhpDir(branch), "ext", PhpExtensions.OpcacheFile));
         return new PhpIniOptions(on, LoadOpcacheModule: dll && opcacheOn, OpcacheEnabled: opcacheOn,
             PrependFile: Settings.ProfilingEnabled ? WriteCollector() : null,
-            Xdebug: XdebugIniFor(branch));
+            Xdebug: XdebugIniFor(branch), Linux: !Platform.IsWindows, LoadFirst: LinuxLoadFirst(branch, on));
+    }
+
+    /// <summary>Linux: the shared extensions that must be loaded before the ones built on them (only those this PHP really has).</summary>
+    IReadOnlyList<string> LinuxLoadFirst(string branch, IEnumerable<string> on)
+    {
+        if (Platform.IsWindows) return Array.Empty<string>();
+        var ext = Path.Combine(PhpDir(branch), "ext");
+        bool Has(string n) => File.Exists(Path.Combine(ext, n + ".so"));
+        var all = on.ToList();
+        var first = new List<string>();
+        if (all.Any(e => e is "mysqli" or "pdo_mysql") && Has("mysqlnd")) first.Add("mysqlnd");
+        if (all.Any(e => e.StartsWith("pdo", StringComparison.Ordinal)) && Has("pdo")) first.Add("pdo");
+        if (all.Any(e => e is "dom" or "simplexml" or "xmlreader" or "xmlwriter" or "xsl") && Has("xml")) first.Add("xml");
+        return first;
     }
 
     /// <summary>Writes the collector PHP script (it holds the log path and this run's beacon key) and returns its path.</summary>
@@ -303,7 +392,7 @@ public sealed class Stack : IDisposable
         if (Settings.ProfilingEnabled) WriteCollector();
     }
 
-    public bool XdebugInstalled(string branch) => File.Exists(Path.Combine(PhpDir(branch), "ext", "php_xdebug.dll"));
+    public bool XdebugInstalled(string branch) => File.Exists(Path.Combine(PhpDir(branch), "ext", PhpExtensions.XdebugFile));
     public bool XdebugOn(string branch) => Settings.XdebugBranches.Contains(branch) && XdebugInstalled(branch) && Profiling.XdebugResolver.Supports(branch);
 
     XdebugIniOptions? XdebugIniFor(string branch)
@@ -334,6 +423,8 @@ public sealed class Stack : IDisposable
         if (!Profiling.XdebugResolver.Supports(branch)) throw new InvalidOperationException($"Xdebug profiling needs PHP 7.4 or newer (this is PHP {branch}).");
         if (on)
         {
+            if (!Platform.IsWindows && !XdebugInstalled(branch))
+                throw new InvalidOperationException($"Xdebug isn't installed for PHP {branch}. Install your distribution's package (php{branch}-xdebug on Ubuntu, Mint and Debian; php{branch.Replace(".", "")}-php-pecl-xdebug3 from Remi on Fedora), then try again.");
             if (!XdebugInstalled(branch))
             {
                 p?.Report($"Finding Xdebug for PHP {branch}...");
@@ -452,12 +543,13 @@ public sealed class Stack : IDisposable
         Save();
 
         // The change is picked up when Apache next starts. If it is serving right now, restart it so it applies.
-        if (Settings.WebServer == WebServerKind.Apache && Supervisor.Get("apache")?.State == ServiceState.Running)
+        if (Supervisor.Get("apache")?.State == ServiceState.Running)
         {
             p?.Report("Restarting Apache...");
             await WriteWebConfigAsync(p, ct);
             await ReloadWebServerAsync(ct);
         }
+        await SyncDbInstancesAsync(p, ct);
     }
 
     IReadOnlyList<string> ApacheOptionalModules()
@@ -572,6 +664,8 @@ public sealed class Stack : IDisposable
     {
         if (id == "php" && (Settings.DefaultPhp == series || Settings.Sites.Any(s => s.Php == series)))
             throw new InvalidOperationException($"PHP {series} is the default or used by a site. Switch those first.");
+        if (id == "mariadb" && Settings.Sites.Any(s => s.Db == series))
+            throw new InvalidOperationException($"MariaDB {series} is used by a site. Move that site to another database first.");
         if (id != "php" && EffectiveActive(id) == series)
             throw new InvalidOperationException($"{Catalog.Shapes[id].Name} {series} is the active version. Make another one active first.");
         var dir = Paths.ComponentDir(id, series);
@@ -584,6 +678,7 @@ public sealed class Stack : IDisposable
     // -------------------------------------------------------------- service specs
     public ServiceSpec SpecFor(string id)
     {
+        if (IsExtraDbId(id)) return ExtraDbSpec(ExtraDbSeries(id));
         switch (id)
         {
             case "nginx":
@@ -596,7 +691,9 @@ public sealed class Stack : IDisposable
                     "-p", Util.Fwd(Path.Combine(Paths.Etc, "nginx")) + "/",
                     "-c", Util.Fwd(Path.Combine(Paths.Etc, "nginx", "nginx.conf"))
                 };
-                return new ServiceSpec(id, "nginx", exe, args, dir, LogOf(id), null, Settings.HttpPort,
+                // A distro's nginx opens its compiled-in error log (/var/log/nginx) before it reads our config; -e redirects that early log.
+                if (!Platform.IsWindows) args = args.Concat(new[] { "-e", Util.Fwd(Path.Combine(Paths.Logs, "nginx-start.log")) }).ToArray();
+                return new ServiceSpec(id, "nginx", exe, args, dir, LogOf(id), null, IsBackServer(id) ? Settings.WebBackPort : Settings.HttpPort,
                     new StopCommand(exe, args.Concat(new[] { "-s", "quit" }).ToArray()));
             }
             case "apache":
@@ -604,13 +701,14 @@ public sealed class Stack : IDisposable
                 var pkg = ActivePkg("apache");
                 var dir = Installer.DirOf(pkg);
                 var args = new[] { "-d", Util.Fwd(dir), "-f", Util.Fwd(Path.Combine(Paths.Etc, "apache", "httpd.conf")) };
-                return new ServiceSpec(id, "Apache", Installer.PathOf(pkg), args, dir, LogOf(id), null, Settings.HttpPort);
+                if (!Platform.IsWindows) args = args.Concat(new[] { "-DFOREGROUND" }).ToArray();   // Apache on Linux forks into the background unless told not to
+                return new ServiceSpec(id, "Apache", Installer.PathOf(pkg), args, dir, LogOf(id), null, IsBackServer(id) ? Settings.WebBackPort : Settings.HttpPort);
             }
             case "mariadb":
             {
                 var pkg = ActivePkg("mariadb");
                 var dir = Installer.DirOf(pkg);
-                var admin = Path.Combine(dir, "bin", "mariadb-admin.exe");
+                var admin = Path.Combine(dir, "bin", Util.Exe("mariadb-admin"));
                 return new ServiceSpec(id, "MariaDB", Installer.PathOf(pkg),
                     new[] { "--defaults-file=" + Path.Combine(Paths.Etc, "mariadb", pkg.Series, "my.ini"), "--console" },
                     dir, LogOf(id), null, DbBackendPort,
@@ -619,7 +717,7 @@ public sealed class Stack : IDisposable
             case "redis":
             {
                 var dir = Installer.DirOf(Catalog.Redis);
-                var cli = Path.Combine(dir, "redis-cli.exe");
+                var cli = Path.Combine(dir, Util.Exe("redis-cli"));
                 return new ServiceSpec(id, "Redis", Installer.PathOf(Catalog.Redis),
                     new[] { Path.Combine(Paths.Etc, "redis", "redis.conf") },
                     dir, LogOf(id), null, Settings.RedisPort,
@@ -642,31 +740,21 @@ public sealed class Stack : IDisposable
         }
     }
 
-    ServiceSpec PhpWorkerSpec(string branch, int port, int index) =>
-        new($"php-{branch}-{index}", $"PHP {branch} #{index}",
-            Path.Combine(PhpDir(branch), "php-cgi.exe"),
-            new[] { "-b", $"127.0.0.1:{port}" },
+    ServiceSpec PhpWorkerSpec(string branch, int port, int index)
+    {
+        // php-cgi takes the port on its command line; PHP-FPM wants a small config file per pool.
+        var args = Platform.IsWindows
+            ? new[] { "-b", $"127.0.0.1:{port}" }
+            : FpmArgs(WritePhpFpmConf(branch, port));
+        return new($"php-{branch}-{index}", $"PHP {branch} #{index}", PhpServerExe(branch), args,
             PhpDir(branch), LogOf($"php-{branch}"), PhpEnv(branch), port);
+    }
 
     async Task PrepareAsync(string id, CancellationToken ct)
     {
         if (id == "mariadb")
         {
-            var pkg = ActivePkg("mariadb");
-            var dir = Installer.DirOf(pkg);
-            var data = Path.Combine(Paths.Data, "mariadb", pkg.Series);   // one data dir per series: a downgrade can't corrupt it
-            var etc = Path.Combine(Paths.Etc, "mariadb", pkg.Series);
-            Directory.CreateDirectory(etc);
-            File.WriteAllText(Path.Combine(etc, "my.ini"), ConfigWriter.MyIni(dir, data, DbBackendPort));
-            if (!Directory.Exists(Path.Combine(data, "mysql")))
-            {
-                Directory.CreateDirectory(data);
-                var installDb = new[] { "mariadb-install-db.exe", "mysql_install_db.exe" }
-                    .Select(n => Path.Combine(dir, "bin", n)).FirstOrDefault(File.Exists)
-                    ?? throw new FileNotFoundException("MariaDB's database initialiser was not found in " + Path.Combine(dir, "bin"));
-                var r = await ProcessRunner.RunAsync(installDb, new[] { "--datadir=" + data }, dir, ct: ct);
-                if (!r.Ok) throw new InvalidOperationException("MariaDB initialisation failed:\n" + r.Output);
-            }
+            await PrepareDbAsync(ActivePkg("mariadb"), DbBackendPort, ct);
         }
         else if (id == "redis")
         {
@@ -684,7 +772,9 @@ public sealed class Stack : IDisposable
         if (busy.Length > 0)
             throw new InvalidOperationException(
                 $"{name} can't start: port {string.Join(", ", busy)} is already in use by another program " +
-                "(IIS, Skype, another MySQL/Apache?). Change the port in settings.json or stop that program.");
+                (Platform.IsLinux
+                    ? "(often a system apache2, nginx, mariadb or redis-server). Press \"Stop system services\" on the Services tab, or change the port in settings.json."
+                    : "(IIS, Skype, another MySQL/Apache?). Change the port in settings.json or stop that program."));
     }
 
     async Task EnsureRuntimeAsync(IProgress<string>? p, CancellationToken ct)
@@ -706,6 +796,9 @@ public sealed class Stack : IDisposable
     public async Task StartServiceAsync(string id, IProgress<string>? p = null, CancellationToken ct = default)
     {
         if (id == WebServerId) { await StartWebAsync(p, ct); return; }
+        if (IsBackServer(id)) { await StartWebAsync(p, ct); return; }   // it only ever runs together with the front server
+        if (IsExtraDbId(id)) { await StartExtraDbAsync(ExtraDbSeries(id), p, ct); return; }
+        if (IsWorkerId(id)) { await StartWorkerAsync(id, p, ct); return; }
 
         await EnsureRuntimeAsync(p, ct);
         string name;
@@ -713,7 +806,7 @@ public sealed class Stack : IDisposable
         else
         {
             var pkg = id switch { "redis" => Catalog.Redis, "mailpit" => Catalog.Mailpit, _ => throw new ArgumentException($"Unknown service '{id}'") };
-            await Installer.EnsureAsync(pkg, p, ct);
+            await EnsureFixedAsync(pkg, p, ct);
             name = pkg.Name;
         }
         await PrepareAsync(id, ct);
@@ -727,6 +820,9 @@ public sealed class Stack : IDisposable
         p?.Report($"Starting {name}...");
         await Supervisor.Register(spec).StartAsync(ct: ct);
         if (id == "mariadb" && Settings.ProfilingEnabled) StartDbProxy();
+        // The sites that chose another MariaDB version need their own server up too. Done here, one after the other, so two
+        // starts never initialise the same data folder at once.
+        if (id == "mariadb") foreach (var s in ExtraDbSeriesInUse) await StartExtraDbAsync(s, p, ct);
     }
 
     async Task StartWebAsync(IProgress<string>? p, CancellationToken ct)
@@ -734,6 +830,7 @@ public sealed class Stack : IDisposable
         if (Supervisor.Get(WebServerId)?.State is ServiceState.Running or ServiceState.Starting) return;
 
         await EnsureRuntimeAsync(p, ct);
+        await AdoptInstalledPhpAsync(p, ct);
         if (Settings.ProfilingEnabled) StartProbe();   // before php.ini is written: the collector only adds the probe tag if it is being served
         await Task.WhenAll(
             EnsureActiveAsync(WebServerId, p, ct),
@@ -741,26 +838,63 @@ public sealed class Stack : IDisposable
             Installer.EnsureAsync(Catalog.Mkcert, p, ct),
             Task.WhenAll(BranchesInUse.Select(b => EnsurePhpAsync(b, p, ct))));
 
+        await EnsureLowPortsAsync(p);
         ThrowIfPortBusy(ActivePkg(WebServerId).Name, Settings.HttpPort, Settings.HttpsPort);
         await WriteWebConfigAsync(p, ct);
+        await StartBackServerAsync(p, ct);
         if (Settings.ProfilingEnabled) StartTailer();
         HostsFile.Apply(AllDomains());   // phpmyadmin.test / mail.test need entries from the very first start
         await StartPhpWorkersAsync(ct);
         p?.Report($"Starting {ActivePkg(WebServerId).Name}...");
         await Supervisor.Register(SpecFor(WebServerId)).StartAsync(ct: ct);
+        await StartEnabledWorkersAsync(p, ct);
     }
 
-    public Task StartAllAsync(IProgress<string>? p = null, CancellationToken ct = default) =>
-        Task.WhenAll(CoreServiceIds.Append(WebServerId).Select(id => StartServiceAsync(id, p, ct)));
+    /// <summary>Starts the second web server (the one some sites are pinned to), if there is one. Its config has to be written already.</summary>
+    async Task StartBackServerAsync(IProgress<string>? p, CancellationToken ct)
+    {
+        if (BackServerId is not { } b || Supervisor.Get(b)?.State is ServiceState.Running or ServiceState.Starting) return;
+        ThrowIfPortBusy(ActivePkg(b).Name, Settings.WebBackPort);
+        p?.Report($"Starting {ActivePkg(b).Name} for the sites pinned to it...");
+        await Supervisor.Register(SpecFor(b)).StartAsync(ct: ct);
+    }
+
+    /// <summary>Starts everything. One service that can't start doesn't hide the others: it reports what started and what didn't, with each reason.</summary>
+    public async Task StartAllAsync(IProgress<string>? p = null, CancellationToken ct = default)
+    {
+        var ids = CoreServiceIds.Append(WebServerId).ToArray();
+        var tasks = ids.Select(id => StartServiceAsync(id, p, ct)).ToArray();
+        try { await Task.WhenAll(tasks); } catch { /* each result is read below */ }
+        ct.ThrowIfCancellationRequested();
+
+        var failed = ids.Zip(tasks, (id, t) => (id, t)).Where(x => x.t.IsFaulted).ToList();
+        if (failed.Count == 0) return;
+        string Nice(string id) => id switch { "mariadb" => "MariaDB", "redis" => "Redis", "mailpit" => "Mailpit", "nginx" => "nginx", "apache" => "Apache", _ => id };
+        var reasons = failed.Select(x => (Name: Nice(x.id), Why: x.t.Exception!.GetBaseException().Message)).ToList();
+        foreach (var r in reasons) p?.Report($"{r.Name}: {r.Why}");
+        var started = ids.Except(failed.Select(x => x.id)).Select(Nice).ToList();
+        if (reasons.Count == 1 && started.Count == 0) throw new InvalidOperationException(reasons[0].Why);
+        throw new InvalidOperationException(
+            (started.Count > 0 ? $"Started: {string.Join(", ", started)}.\n\n" : "") +
+            "Couldn't start:\n" + string.Join("\n\n", reasons.Select(r => $"{r.Name}: {r.Why}")));
+    }
 
     public async Task StopServiceAsync(string id)
     {
+        if (IsExtraDbId(id))
+        {
+            StopExtraProxy(ExtraDbSeries(id));
+            await (Supervisor.Get(id)?.StopAsync() ?? Task.CompletedTask);
+            return;
+        }
         if (id == "mariadb") StopDbProxy();                 // drop app connections first, then MariaDB
         if (id == WebServerId)
         {
             StopTailer();
             StopProbe();
             await (Supervisor.Get(id)?.StopAsync() ?? Task.CompletedTask);
+            foreach (var other in WebServerIds.Where(x => x != id)) await (Supervisor.Get(other)?.StopAsync() ?? Task.CompletedTask);
+            await StopWorkersAsync();
             await Task.WhenAll(Supervisor.All.Where(s => s.Spec.Id.StartsWith("php-")).Select(s => s.StopAsync()));
         }
         else await (Supervisor.Get(id)?.StopAsync() ?? Task.CompletedTask);
@@ -769,6 +903,7 @@ public sealed class Stack : IDisposable
     public Task StopAllAsync()
     {
         StopDbProxy();
+        StopAllExtraProxies();
         StopTailer();
         StopProbe();
         return Supervisor.StopAllAsync();
@@ -778,7 +913,7 @@ public sealed class Stack : IDisposable
     void StartDbProxy()
     {
         if (_dbProxy != null) return;
-        Profiling.IConnectionOwners owners = OperatingSystem.IsWindows() ? new Profiling.WindowsConnectionOwners() : Profiling.NullConnectionOwners.Instance;
+        Profiling.IConnectionOwners owners = Profiling.ConnectionOwners.Create();
         var proxy = new Profiling.MySqlProxy(Settings.MariaDbPort, Settings.MariaDbInternalPort, Profile, owners);
         proxy.Start();
         _dbProxy = proxy;
@@ -823,7 +958,9 @@ public sealed class Stack : IDisposable
         bool Up(string id) => Supervisor.Get(id)?.State is ServiceState.Running or ServiceState.Starting;
         var dbWas = Up("mariadb");
         var webWas = Up(WebServerId);
+        var extrasWas = Supervisor.All.Select(x => x.Spec.Id).Where(IsExtraDbId).Where(Up).ToList();   // their ports move too
 
+        foreach (var e in extrasWas) await StopServiceAsync(e);
         if (dbWas) await StopServiceAsync("mariadb");
         if (webWas) await StopServiceAsync(WebServerId);
         Settings.ProfilingEnabled = on;
@@ -831,6 +968,7 @@ public sealed class Stack : IDisposable
         if (!on) Profile.Clear();
         p?.Report(on ? "Profiling on" : "Profiling off");
         if (dbWas) await StartServiceAsync("mariadb", p, ct);
+        foreach (var e in extrasWas) await StartServiceAsync(e, p, ct);
         if (webWas) await StartServiceAsync(WebServerId, p, ct);
     }
 
@@ -845,7 +983,7 @@ public sealed class Stack : IDisposable
         var certs = new CertManager(Paths, Installer.PathOf(Catalog.Mkcert));
         if (!Settings.CaInstalled)
         {
-            p?.Report("Installing local certificate authority (Windows may ask you to confirm)...");
+            p?.Report(Platform.IsWindows ? "Installing local certificate authority (Windows may ask you to confirm)..." : "Installing local certificate authority (you may be asked for your password)...");
             await certs.InstallCaAsync(ct);
             Settings.CaInstalled = true;
             Save();
@@ -853,28 +991,61 @@ public sealed class Stack : IDisposable
 
         var specs = BuildSiteSpecs();
         foreach (var s in specs.Where(s => s.Https)) await certs.EnsureAsync(s.Domain, ct);
+        if (BackServerId is { } backId) await EnsureActiveAsync(backId, p, ct);
 
         var defaultRoot = Path.Combine(Paths.Etc, "default-site");
         Directory.CreateDirectory(defaultRoot);
         File.WriteAllText(Path.Combine(defaultRoot, "index.html"), ConfigWriter.DefaultPageHtml(specs.Select(x => x.Domain)));
 
-        var prefix = Path.Combine(Paths.Etc, WebServerId);
+        WriteServerConfig(WebServerId, specs, defaultRoot, back: false);
+        if (BackServerId is { } b2)
+            WriteServerConfig(b2, specs.Where(x => x.BackPort > 0).ToList(), null, back: true);
+        WritePhpMyAdminConfig();
+    }
+
+    bool? _nginxSubFilter;
+    /// <summary>
+    /// Whether this nginx can rewrite page content (the sub_filter module), which shared sites use to turn their .test links into the
+    /// address the phone used. The nginx we download for Windows has it; a distro's build might not, and an unknown directive stops nginx.
+    /// </summary>
+    bool NginxHasSubFilter()
+    {
+        if (_nginxSubFilter is { } known) return known;
+        if (Platform.IsWindows) return (_nginxSubFilter = true).Value;
+        try
+        {
+            var r = ProcessRunner.RunAsync(Installer.PathOf(ActivePkg("nginx")), new[] { "-V" }, timeout: TimeSpan.FromSeconds(10)).GetAwaiter().GetResult();
+            _nginxSubFilter = r.Output.Contains("http_sub_module", StringComparison.Ordinal);
+        }
+        catch (Exception ex) when (ex is IOException or InvalidOperationException or System.ComponentModel.Win32Exception or TimeoutException or OperationCanceledException)
+        { _nginxSubFilter = false; }
+        return _nginxSubFilter.Value;
+    }
+
+    void WriteServerConfig(string id, IReadOnlyList<SiteSpec> specs, string? defaultRoot, bool back)
+    {
+        var prefix = Path.Combine(Paths.Etc, id);
         Directory.CreateDirectory(Path.Combine(prefix, "logs"));
         Directory.CreateDirectory(Path.Combine(prefix, "temp"));
-
-        if (Settings.WebServer == WebServerKind.Nginx)
+        var listen = back ? Settings.WebBackPort : 0;
+        var htpasswd = Path.Combine(prefix, "share.htpasswd");
+        if (Settings.SharePasswordOn && !string.IsNullOrEmpty(Settings.SharePassword))
+            File.WriteAllText(htpasswd, LanShare.HtpasswdLine(LanShare.User, Settings.SharePassword) + "\n");
+        else if (File.Exists(htpasswd))
+            File.WriteAllText(htpasswd, "");   // empty file: nobody can log in, and the config never points at it anyway
+        if (id == "nginx")
         {
             var fcgi = Path.Combine(prefix, "fastcgi_params");
-            File.WriteAllText(fcgi, ConfigWriter.FastCgiParams);
+            File.WriteAllText(fcgi, back ? ConfigWriter.FastCgiParamsBack : ConfigWriter.FastCgiParams);
             File.WriteAllText(Path.Combine(prefix, "nginx.conf"),
-                ConfigWriter.Nginx(Settings, specs, Installer.DirOf(ActivePkg("nginx")), prefix, fcgi, Settings.ProfilingEnabled, defaultRoot, BrowserProbeActive));
+                ConfigWriter.Nginx(Settings, specs, Installer.DirOf(ActivePkg("nginx")), prefix, fcgi, Settings.ProfilingEnabled, defaultRoot, BrowserProbeActive, listen,
+                    tempDir: Platform.IsWindows ? null : Path.Combine(prefix, "temp"), subFilter: NginxHasSubFilter()));
         }
         else
         {
             File.WriteAllText(Path.Combine(prefix, "httpd.conf"),
-                ConfigWriter.Apache(Settings, specs, Installer.DirOf(ActivePkg("apache")), prefix, Settings.ProfilingEnabled, ApacheOptionalModules(), defaultRoot, BrowserProbeActive));
+                ConfigWriter.Apache(Settings, specs, Installer.DirOf(ActivePkg("apache")), prefix, Settings.ProfilingEnabled, ApacheOptionalModules(), defaultRoot, BrowserProbeActive, listen, LinuxApacheFor(ActivePkg("apache"))));
         }
-        WritePhpMyAdminConfig();
     }
 
     void WritePhpMyAdminConfig()
@@ -889,7 +1060,9 @@ public sealed class Stack : IDisposable
         var tmp = Path.Combine(Paths.Data, "pma-tmp");
         Directory.CreateDirectory(tmp);
         File.WriteAllText(Path.Combine(dir, "config.inc.php"),
-            ConfigWriter.PhpMyAdminConfig(Settings.PmaSecret, tmp, DbBackendPort));
+            ConfigWriter.PhpMyAdminConfig(Settings.PmaSecret, tmp, DbBackendPort,
+                ExtraDbSeriesInUse.Select(x => ($"MariaDB {x}", DbBackendPortFor(x))).ToList(),
+                DefaultDbSeries is { } d ? $"MariaDB {d} (default)" : null));
         // php-cgi reads .user.ini from the script's folder before the script runs. phpMyAdmin is older than the newest PHP,
         // and a single deprecation notice printed before it starts its session is enough to break its login page.
         File.WriteAllText(Path.Combine(dir, ".user.ini"), ConfigWriter.PhpMyAdminUserIni);
@@ -897,12 +1070,18 @@ public sealed class Stack : IDisposable
 
     public async Task ReloadWebServerAsync(CancellationToken ct = default)
     {
-        var svc = Supervisor.Get(WebServerId);
-        if (svc is not { State: ServiceState.Running }) return;
+        if (Supervisor.Get(WebServerId) is not { State: ServiceState.Running } front)
+        {
+            // The front isn't up, but a leftover back server (its pin was just removed, say) shouldn't linger.
+            foreach (var i in WebServerIds) await (Supervisor.Get(i)?.StopAsync() ?? Task.CompletedTask);
+            return;
+        }
 
         // A full restart for both. nginx's "-s reload" on Windows leaves the old worker processes alive and still accepting
         // connections, so a newly added site can keep getting the old configuration. Restarting takes about a second.
-        await svc.StopAsync();
+        foreach (var i in WebServerIds.Where(x => x != WebServerId)) await (Supervisor.Get(i)?.StopAsync() ?? Task.CompletedTask);
+        await front.StopAsync();
+        await StartBackServerAsync(null, ct);
         await Supervisor.Register(SpecFor(WebServerId)).StartAsync(ct: ct);
     }
 
@@ -927,16 +1106,38 @@ public sealed class Stack : IDisposable
             throw new ArgumentException($"Unsupported PHP version '{s.Php}'.");
         if (!Directory.Exists(s.Root))
             throw new DirectoryNotFoundException($"Project folder not found: {s.Root}");
+        s.Db = (s.Db ?? "").Trim();
+        if (s.Db.Length > 0 && !SeriesRx.IsMatch(s.Db))
+            throw new ArgumentException($"Database version '{s.Db}' isn't a MariaDB version (use something like 11.4).");
+        ValidateWorkers(s.Workers);
+        s.Server = (s.Server ?? "").Trim().ToLowerInvariant();
+        if (s.Server.Length > 0 && s.Server is not ("nginx" or "apache"))
+            throw new ArgumentException($"Web server '{s.Server}' must be nginx or apache (or blank to follow the default).");
         s.PublicDir = Site.NormalizePublicDir(s.PublicDir);   // blank or "/" = serve the project folder itself
         if (s.PublicDir.Length > 0 && !Directory.Exists(Path.Combine(s.Root, s.PublicDir)))
             throw new DirectoryNotFoundException(
                 $"There is no \"{s.PublicDir}\" folder inside {s.Root}. Leave the public folder blank to serve the project folder itself.");
     }
 
-    public async Task<Site> AddSiteAsync(Site site, IProgress<string>? p = null, CancellationToken ct = default)
+    /// <param name="useManifest">
+    /// True when a person adds an existing folder: if the folder has a rhapsody-server.json, its PHP version, public folder, HTTPS
+    /// choice and extensions are used, and anything that differs on this machine is reported through <paramref name="p"/>.
+    /// False for changes the person makes by hand (such as switching PHP in the table), which must not be undone by the file.
+    /// </param>
+    public async Task<Site> AddSiteAsync(Site site, IProgress<string>? p = null, CancellationToken ct = default, bool useManifest = false)
     {
+        ProjectManifest? manifest = null;
+        if (useManifest && Directory.Exists(site.Root))
+        {
+            manifest = ProjectManifest.Load(site.Root);   // a broken file throws a plain message instead of being ignored
+            if (manifest != null) foreach (var n in ApplyManifestFields(manifest, site)) p?.Report(n);
+        }
         ValidateSite(site);
         await EnsurePhpAsync(site.Php, p, ct);
+        await EnsureSiteDbAsync(site, lenient: manifest != null, p, ct);
+        if (manifest != null) foreach (var n in await ApplyManifestExtensionsAsync(manifest, site.Php, p, ct)) p?.Report(n);
+        if (manifest != null) foreach (var n in await ApplyManifestModulesAsync(manifest, site, p, ct)) p?.Report(n);
+        if (manifest != null) foreach (var n in await ApplyManifestServicesAsync(manifest, p, ct)) p?.Report(n);
         Settings.Sites.RemoveAll(x => x.Name == site.Name);
         Settings.Sites.Add(site);
         Save();
@@ -944,8 +1145,192 @@ public sealed class Stack : IDisposable
         return site;
     }
 
+    // ----------------------------------------------------- project manifest (rhapsody-server.json)
+    /// <summary>Copies the manifest's PHP, public folder and HTTPS choice onto the site, and returns sentences about what it did and what differs here.</summary>
+    public IReadOnlyList<string> ApplyManifestFields(ProjectManifest m, Site site)
+    {
+        var problems = m.Problems();
+        if (problems.Count > 0)
+            throw new ArgumentException($"{ProjectManifest.FileName} has a problem: " + string.Join(" ", problems));
+
+        var notes = new List<string> { $"Using {ProjectManifest.FileName} from the project." };
+        if (m.Php != null && m.Php != site.Php) { notes.Add($"PHP {m.Php} (the project's choice, instead of {site.Php})."); site.Php = m.Php; }
+        if (m.PublicDir != null) site.PublicDir = m.PublicDir;
+        if (m.Https.HasValue) site.Https = m.Https.Value;
+
+        if (m.Db?.Engine != null && !m.Db.Engine.Equals("mariadb", StringComparison.OrdinalIgnoreCase))
+            notes.Add($"The project asks for the {m.Db.Engine} database; only MariaDB is bundled so far, so the site will use MariaDB.");
+        else if (m.Db?.Version != null)
+        {
+            site.Db = m.Db.Version;
+            var active = DefaultDbSeries;
+            notes.Add(active == m.Db.Version
+                ? $"MariaDB {m.Db.Version}, as the project asks."
+                : $"MariaDB {m.Db.Version}, as the project asks (this machine's default is {active ?? "not installed yet"}). It runs next to the default as its own server, with its own databases, which start empty.");
+        }
+        if (m.Workers is { Count: > 0 })
+        {
+            var before = site.Workers;
+            site.Workers = m.Workers.Select(w =>
+            {
+                var cmd = (w.Command ?? "").Trim();
+                var same = before.FirstOrDefault(x => x.Name == (w.Name ?? "").Trim().ToLowerInvariant() && x.Command == cmd);
+                return new SiteWorker { Name = (w.Name ?? "").Trim().ToLowerInvariant(), Command = cmd, EverySeconds = w.Every ?? 0, Enabled = same?.Enabled ?? false };
+            }).ToList();
+            var fresh = site.Workers.Where(w => !w.Enabled).Select(w => w.Name).ToList();
+            if (fresh.Count > 0)
+                notes.Add($"The project defines background workers ({string.Join(", ", fresh)}). They are off until you turn them on (Sites, Workers), because they run commands on this computer.");
+        }
+        if (m.Web?.Server != null)
+        {
+            site.Server = m.Web.Server.ToLowerInvariant();
+            notes.Add(site.Server == WebServerId
+                ? $"Served by {site.Server}, as the project asks."
+                : $"Served by {site.Server}, as the project asks (this machine's default is {WebServerId}). {char.ToUpper(site.Server[0])}{site.Server[1..]} runs behind the default one for this site.");
+        }
+        return notes;
+    }
+
+    /// <summary>Turns on the Apache modules the manifest lists, if the site is served by Apache and this Apache has them (never turns any off).</summary>
+    public async Task<IReadOnlyList<string>> ApplyManifestModulesAsync(ProjectManifest m, Site site, IProgress<string>? p, CancellationToken ct)
+    {
+        var notes = new List<string>();
+        if (m.Web?.Modules is not { Count: > 0 } || ServerOf(site) != "apache") return notes;
+        await EnsureActiveAsync("apache", p, ct);
+        var available = ApacheModuleCatalog.Discover(Installer.DirOf(ActivePkg("apache"))) ?? new List<string>();
+        var have = ApacheModuleCatalog.Optional(Settings.ApacheModules, available).ToHashSet();
+        var wanted = m.Web.Modules.Select(x => x.Trim().ToLowerInvariant()).Distinct().Where(x => !ApacheModuleCatalog.Required.Contains(x)).ToList();
+        var absent = wanted.Where(x => !available.Contains(x)).ToList();
+        var add = wanted.Except(absent).Where(x => !have.Contains(x)).ToList();
+        if (absent.Count > 0) notes.Add($"This Apache has no module named: {string.Join(", ", absent)}.");
+        if (add.Count > 0)
+        {
+            Settings.ApacheModules = ApacheModuleCatalog.Optional(have.Concat(add), available).ToList();
+            Save();
+            notes.Add($"Turned on Apache modules: {string.Join(", ", add)}.");
+        }
+        return notes;
+    }
+
+    /// <summary>Starts the services the manifest says the project needs (Redis, the mail catcher). A failure is a note, never a refusal.</summary>
+    public async Task<IReadOnlyList<string>> ApplyManifestServicesAsync(ProjectManifest m, IProgress<string>? p, CancellationToken ct)
+    {
+        var notes = new List<string>();
+        foreach (var id in (m.Services ?? new()).Select(x => x.Trim().ToLowerInvariant()).Distinct().Where(x => ProjectManifest.ServiceNames.Contains(x)))
+        {
+            if (Supervisor.Get(id)?.State is ServiceState.Running or ServiceState.Starting) continue;
+            try { await StartServiceAsync(id, p, ct); notes.Add($"Started {id}, which the project needs."); }
+            catch (Exception ex) when (ex is InvalidOperationException or HttpRequestException or IOException)
+            { notes.Add($"The project needs {id}, but it didn't start: {ex.Message}"); }
+        }
+        return notes;
+    }
+
+    /// <summary>Pins a site to nginx or Apache, or (blank) lets it follow the default. A running web server restarts to pick it up.</summary>
+    public async Task SetSiteServerAsync(string siteName, string server, IProgress<string>? p = null, CancellationToken ct = default)
+    {
+        var site = Settings.Sites.FirstOrDefault(x => x.Name.Equals(siteName, StringComparison.OrdinalIgnoreCase))
+            ?? throw new ArgumentException($"There is no site called \"{siteName}\".");
+        server = (server ?? "").Trim().ToLowerInvariant();
+        if (server.Length > 0 && server is not ("nginx" or "apache"))
+            throw new ArgumentException($"'{server}' isn't a web server (use nginx or apache).");
+        if (server == WebServerId) server = "";   // same as the default: just follow it
+        if (server.Length > 0) await EnsureActiveAsync(server, p, ct);   // download first, so a failure leaves the site as it was
+        site.Server = server;
+        Save();
+        await ApplyAsync(p, ct);
+    }
+
+    /// <summary>Turns on the extensions the manifest lists (never turns any off). PHP must already be installed.</summary>
+    public async Task<IReadOnlyList<string>> ApplyManifestExtensionsAsync(ProjectManifest m, string branch, IProgress<string>? p, CancellationToken ct)
+    {
+        var notes = new List<string>();
+        if (m.Extensions is not { Count: > 0 }) return notes;
+        var available = PhpExtensions.Discover(PhpDir(branch), branch);
+        var on = PhpExtensions.Effective(Settings.PhpExtensions.GetValueOrDefault(branch), branch, available).ToHashSet();
+        var wanted = m.Extensions.Select(x => x.Trim().ToLowerInvariant()).Distinct().ToList();
+        var missing = wanted.Where(x => !on.Contains(x)).ToList();
+        var absent = missing.Where(x => !available.Contains(x)).ToList();
+        var toAdd = missing.Except(absent).ToList();
+        if (absent.Count > 0) notes.Add($"PHP {branch} has no build of: {string.Join(", ", absent)}.");
+        if (toAdd.Count > 0)
+        {
+            await SetPhpExtensionsAsync(branch, on.Concat(toAdd), p, ct);
+            notes.Add($"Turned on PHP extensions: {string.Join(", ", toAdd)}.");
+        }
+        return notes;
+    }
+
+    /// <summary>What this site's environment looks like right now, as a manifest. Keeps keys already in the project's file that this app doesn't know.</summary>
+    public ProjectManifest BuildManifest(Site site)
+    {
+        ProjectManifest m;
+        try { m = ProjectManifest.Load(site.Root) ?? new ProjectManifest(); }
+        catch (ArgumentException) { m = new ProjectManifest(); }   // a broken file is replaced by a good one when the person asks to save
+        m.Version = ProjectManifest.CurrentVersion;
+        m.Php = site.Php;
+        m.PublicDir = site.PublicDir;
+        m.Https = site.Https;
+        if (IsSeriesInstalled("php", site.Php))
+        {
+            var available = PhpExtensions.Discover(PhpDir(site.Php), site.Php);
+            m.Extensions = PhpExtensions.Effective(Settings.PhpExtensions.GetValueOrDefault(site.Php), site.Php, available)
+                .Where(e => !PhpExtensions.Essential.Contains(e)).OrderBy(e => e, StringComparer.Ordinal).ToList();
+        }
+        m.Db ??= new ProjectManifest.ManifestDb();
+        m.Db.Engine = "mariadb";
+        m.Db.Version = SiteDbSeries(site) ?? m.Db.Version;
+        m.Workers = site.Workers.Count == 0 ? null
+            : site.Workers.Select(w => new ProjectManifest.ManifestWorker { Name = w.Name, Command = w.Command, Every = w.EverySeconds > 0 ? w.EverySeconds : null }).ToList();
+        m.Web ??= new ProjectManifest.ManifestWeb();
+        m.Web.Server = ServerOf(site);
+        if (ServerOf(site) == "apache") m.Web.Modules = ApacheModuleCatalog.Optional(Settings.ApacheModules, null).OrderBy(x => x, StringComparer.Ordinal).ToList();
+
+        return m;
+    }
+
+    /// <summary>Writes rhapsody-server.json into the site's folder and returns its path.</summary>
+    public string WriteManifest(string siteName)
+    {
+        var site = Settings.Sites.FirstOrDefault(x => x.Name.Equals(siteName, StringComparison.OrdinalIgnoreCase))
+            ?? throw new ArgumentException($"There is no site called \"{siteName}\".");
+        if (!Directory.Exists(site.Root)) throw new DirectoryNotFoundException($"Project folder not found: {site.Root}");
+        BuildManifest(site).Save(site.Root);
+        return ProjectManifest.PathIn(site.Root);
+    }
+
+    // ------------------------------------------------------------------ terminal shims
+    public string ShimsDir => Path.Combine(Paths.Root, "shims");
+
+    /// <summary>Keeps the shim folder's map of sites and default PHP current. Quiet: a failure here never blocks anything else.</summary>
+    public void RefreshShims()
+    {
+        try
+        {
+            new CliShims(ShimsDir).Write(
+                Settings.Sites.Select(s => new CliShims.Site(s.Root, s.Php)),
+                EffectiveActive("php") ?? Settings.DefaultPhp,
+                Installer.PathOf(Catalog.Composer),
+                Path.Combine(Paths.Data, "composer"),
+                Paths.Bin, Path.Combine(Paths.Etc));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+    }
+
+    public bool CliOnPath => UserPath.Contains(ShimsDir);
+
+    /// <summary>Puts the shim folder at the front of the user's PATH, or takes it out. Terminals opened afterwards see the change.</summary>
+    public void SetCliOnPath(bool on)
+    {
+        if (!UserPath.IsAvailable) throw new InvalidOperationException("The terminal commands are only available on Windows and Linux.");
+        RefreshShims();
+        if (on) UserPath.Add(ShimsDir); else UserPath.Remove(ShimsDir);
+    }
+
     public async Task RemoveSiteAsync(string name, IProgress<string>? p = null, CancellationToken ct = default)
     {
+        await StopWorkersAsync(name);
+        Settings.SharedSites.RemoveAll(x => x.Equals(name, StringComparison.OrdinalIgnoreCase));
         Settings.Sites.RemoveAll(x => x.Name == name);
         Save();
         await ApplyAsync(p, ct);
@@ -967,6 +1352,7 @@ public sealed class Stack : IDisposable
     public void Dispose()
     {
         StopDbProxy();
+        StopAllExtraProxies();
         StopTailer();
         StopProbe();
         Supervisor.Dispose();

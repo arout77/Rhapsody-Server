@@ -127,7 +127,7 @@ public sealed class DashboardServer : IDisposable
             if (method == "GET" && (path == "/" || path == "/index.html")) { await SendPageAsync(res); return; }
             if (method == "GET" && path.StartsWith("/assets/")) { await SendAssetAsync(res, path["/assets/".Length..]); return; }
             if (!path.StartsWith("/api/")) { await SendAsync(res, 404, Err("Not found")); return; }
-            if (!TokenOk(req, allowQuery: path == "/api/events")) { await SendAsync(res, 401, Err("Missing or wrong token. Open Rhapsody Server from the tray icon.")); return; }
+            if (!TokenOk(req, allowQuery: path == "/api/events")) { await SendAsync(res, 401, Err("Missing or wrong token. Open Rhapsody Server from its tray icon (Windows) or its applications-menu entry (Linux).")); return; }
 
             var seg = path.Split('/', StringSplitOptions.RemoveEmptyEntries);   // ["api", ...]
             var a1 = seg.Length > 1 ? seg[1] : "";
@@ -184,6 +184,36 @@ public sealed class DashboardServer : IDisposable
                     await Reply(res, await RunOp($"Switching {a2} to PHP {b.Php}", (p, ct) => _backend.SetSitePhpAsync(a2, b.Php, p, ct)));
                     return;
                 }
+                case ("PUT", "sites") when a3 == "db" && a2 != "":
+                {
+                    var b = await Body<SiteDbRequest>(req);
+                    await Reply(res, await RunOp($"Switching {a2} database", (p, ct) => _backend.SetSiteDbAsync(a2, b.Series ?? "", b.CopyData == true, p, ct)));
+                    return;
+                }
+                case ("PUT", "sites") when a3 == "web" && a2 != "":
+                {
+                    var b = await Body<SiteWebRequest>(req);
+                    await Reply(res, await RunOp($"Switching {a2} web server", (p, ct) => _backend.SetSiteWebAsync(a2, b.Server ?? "", p, ct)));
+                    return;
+                }
+                case ("PUT", "sites") when a3 == "share" && a2 != "":
+                {
+                    var b = await Body<SiteShareRequest>(req);
+                    await Reply(res, await RunOp(b.On ? $"Sharing {a2} on your network" : $"Stopping sharing of {a2}", (p, ct) => _backend.SetSiteSharedAsync(a2, b.On, p, ct)));
+                    return;
+                }
+                case ("PUT", "share") when a2 == "password":
+                {
+                    var b = await Body<SharePasswordRequest>(req);
+                    await Reply(res, await RunOp("Saving the shared-sites password setting", (p, ct) => _backend.SetSharePasswordAsync(b.On, p, ct)));
+                    return;
+                }
+                case ("PUT", "sites") when a3 == "workers" && a2 != "":
+                {
+                    var b = await Body<SiteWorkersRequest>(req);
+                    await Reply(res, await RunOp($"Saving {a2} workers", (p, ct) => _backend.SetSiteWorkersAsync(a2, b.Workers ?? Array.Empty<WorkerDto>(), p, ct)));
+                    return;
+                }
                 case ("POST", "sites") when a3 == "rhapsody" && a2 != "":
                 {
                     var b = await Body<RhapsodyCommandRequest>(req);
@@ -199,6 +229,16 @@ public sealed class DashboardServer : IDisposable
                 case ("POST", "sites") when a3 == "check" && a2 != "":
                     await SendAsync(res, 200, new { report = await _backend.CheckSiteAsync(a2, _cts.Token) });
                     return;
+                case ("POST", "sites") when a3 == "manifest" && a2 != "":
+                    await SendAsync(res, 200, _backend.SaveSiteManifest(a2));
+                    return;
+                case ("PUT", "cli"):
+                {
+                    var b = await Body<CliShimsRequest>(req);
+                    _backend.SetCliShims(b.On);
+                    await SendAsync(res, 200, new { ok = true });
+                    return;
+                }
                 case ("DELETE", "sites") when a2 != "":
                     await Reply(res, await RunOp("Removing site", (p, ct) => _backend.RemoveSiteAsync(a2, p, ct)));
                     return;
@@ -390,6 +430,16 @@ public sealed class DashboardServer : IDisposable
                     await SendAsync(res, 200, await _backend.ExplainAsync(await Body<ExplainRequest>(req), _cts.Token));
                     return;
                 }
+
+                case ("GET", "system") when a2 == "setup":
+                    await SendAsync(res, 200, await _backend.GetSystemSetupAsync(_cts.Token));
+                    return;
+                case ("POST", "system") when a2 == "setup":
+                    await Reply(res, await RunOp("Setting up this computer", (p, ct) => _backend.SetUpSystemAsync(p, ct)));
+                    return;
+                case ("POST", "system") when a2 == "conflicts":
+                    await Reply(res, await RunOp("Stopping system services", (p, ct) => _backend.ResolveConflictsAsync(p, ct)));
+                    return;
 
                 case ("POST", "hosts") when a2 == "grant":
                     await Reply(res, await RunOp("Granting hosts-file access", (p, ct) => _backend.GrantHostsAccessAsync(p, ct)));

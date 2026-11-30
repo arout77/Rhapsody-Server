@@ -46,3 +46,37 @@ public sealed class ShellFolderOpener : IFolderOpener
         Process.Start(new ProcessStartInfo("explorer.exe") { UseShellExecute = false, Arguments = $"/select,\"{file}\"" })?.Dispose();
     }
 }
+
+/// <summary>Linux (xdg-open) and macOS (open): the desktop's own file manager and default programs.</summary>
+public sealed class DesktopFolderOpener : IFolderOpener
+{
+    static string Program => Platform.OpenerProgram()!;
+    public bool CanOpen => !OperatingSystem.IsWindows() && Platform.ProgramExists(Program);
+
+    static void Launch(string path)
+    {
+        var psi = new ProcessStartInfo(Program) { UseShellExecute = false, RedirectStandardError = true, RedirectStandardOutput = true };
+        psi.ArgumentList.Add(path);
+        Process.Start(psi)?.Dispose();   // not awaited: file managers may keep running, and xdg-open's exit code says little
+    }
+
+    public void Open(string folder)
+    {
+        if (!CanOpen) throw new InvalidOperationException($"Opening folders needs {Program}.");
+        Launch(folder);
+    }
+
+    public void OpenFile(string file)
+    {
+        if (!CanOpen) throw new InvalidOperationException($"Opening files needs {Program}.");
+        Launch(file);
+    }
+
+    /// <summary>Linux file managers have no common "select this file" switch, so this opens the folder it is in.</summary>
+    public void Reveal(string file) => Open(Path.GetDirectoryName(file) ?? file);
+}
+
+public static class FolderOpeners
+{
+    public static IFolderOpener Create() => OperatingSystem.IsWindows() ? new ShellFolderOpener() : new DesktopFolderOpener();
+}

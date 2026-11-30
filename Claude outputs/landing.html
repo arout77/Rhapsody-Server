@@ -1,0 +1,534 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rhapsody Server | WAMP simplicity with Docker-style environments</title>
+<meta name="description" content="A modern WAMP and XAMPP alternative for Windows, with Docker-style environments: pin PHP, MariaDB and the web server per site, and commit the setup to Git. Built-in profiling, an AI assistant and a one-click Rhapsody scaffold.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+:root{
+  --bg:#0A0E1F; --panel:#0E1326; --panel-2:#11162B; --panel-3:#171D3D;
+  --line:#232A4A; --line-2:#2C3563; --line-3:#38427A;
+  --text:#E7E9F5; --soft:#C3C9E6; --muted:#B4BCDD; --dim:#9AA3C7;
+  --purple:#A78BFA; --purple-hi:#C4B5FD; --brand:#6D4AE8; --green:#34D399; --amber:#FBBF24;
+  --mono:'JetBrains Mono',ui-monospace,Consolas,monospace;
+}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;background:var(--bg);color:var(--text);font-family:'Inter',system-ui,sans-serif;line-height:1.55;-webkit-font-smoothing:antialiased}
+a{color:var(--purple);text-decoration:none}
+a:hover{color:var(--purple-hi)}
+a:focus-visible,button:focus-visible{outline:2px solid var(--purple-hi);outline-offset:3px}
+button{font-family:inherit}
+h1,h2,h3,p{margin:0}
+.page{position:relative;overflow:hidden}
+.glow{position:absolute;top:-220px;left:50%;width:1100px;height:640px;margin-left:-550px;background:radial-gradient(closest-side,rgba(109,74,232,.38),rgba(10,14,31,0));pointer-events:none}
+.wrap{position:relative;max-width:1200px;margin:0 auto;padding:0 32px}
+.mono{font-family:var(--mono)}
+
+/* nav */
+.nav{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:16px;padding-top:24px;padding-bottom:24px}
+.brand{display:flex;align-items:center;gap:12px;color:#fff;font-weight:700;font-size:20px;letter-spacing:-.01em}
+.brand b{color:var(--purple);font-weight:700}
+.links{display:flex;flex-wrap:wrap;align-items:center;gap:8px 28px;font-size:15px}
+.links a{color:var(--soft)}
+.links a:hover{color:#fff}
+
+/* buttons */
+.btn{display:inline-flex;align-items:center;gap:10px;min-height:52px;padding:0 28px;border-radius:12px;font-weight:600;font-size:17px;transition:transform .15s,background .15s}
+.btn:hover{transform:translateY(-1px)}
+.btn-sm{min-height:44px;padding:0 20px;border-radius:10px;font-size:15px}
+.btn-primary{background:var(--brand);color:#fff}
+.btn-primary:hover{background:#7C5CF0;color:#fff}
+.btn-ghost{border:1px solid var(--line-3);background:var(--panel-2);color:var(--text)}
+.btn-ghost:hover{border-color:var(--purple);color:#fff}
+.btn-white{background:#fff;color:#1B1340;font-weight:700}
+.btn-white:hover{background:#EDE9FE;color:#1B1340}
+.btn-outline{border:1px solid #5A66A8;color:#fff}
+.btn-outline:hover{border-color:#fff;color:#fff}
+
+/* hero */
+.hero{display:flex;flex-direction:column;align-items:center;text-align:center;gap:28px;padding-top:56px;padding-bottom:40px}
+.badge{display:inline-flex;align-items:center;gap:10px;padding:8px 16px;border:1px solid var(--line-2);border-radius:999px;background:var(--panel-2);font-size:14px;color:var(--soft)}
+.dot{width:8px;height:8px;border-radius:99px;background:var(--green)}
+.hero h1{font-size:clamp(40px,7vw,68px);line-height:1.04;letter-spacing:-.035em;font-weight:800;max-width:900px;color:#fff}
+.hero h1 span{color:var(--purple)}
+.lead{font-size:20px;color:var(--muted);max-width:720px}
+.btn-row{display:flex;flex-wrap:wrap;justify-content:center;gap:14px}
+.fineprint{font-family:var(--mono);font-size:14px;color:var(--dim)}
+
+/* window mock */
+.shot{max-width:1100px;margin:16px auto 0;padding:0 32px;position:relative}
+.win{border:1px solid var(--line-2);border-radius:18px;background:var(--panel);box-shadow:0 40px 120px rgba(109,74,232,.28);overflow:hidden}
+.win-bar{display:flex;align-items:center;gap:8px;padding:14px 18px;border-bottom:1px solid var(--line);background:var(--panel-2)}
+.win-bar i{width:11px;height:11px;border-radius:99px;background:#3A4270}
+.win-bar span{margin-left:14px;font-family:var(--mono);font-size:13px;color:var(--dim)}
+.win-body{display:flex;flex-wrap:wrap}
+.side{flex:0 0 200px;min-width:200px;padding:20px 16px;border-right:1px solid var(--line);display:flex;flex-direction:column;gap:6px;font-size:15px;color:var(--muted)}
+.side div{padding:10px 12px}
+.side .on{border-radius:8px;background:#1C2246;color:#fff;font-weight:600}
+.side .hi{color:var(--purple-hi)}
+.main{flex:1 1 440px;min-width:0;padding:22px 24px;display:flex;flex-direction:column;gap:18px}
+.main-head{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px}
+.main-head strong{font-size:18px;color:#fff}
+.pills{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.pills small{font-size:13px;color:var(--dim);margin-right:4px}
+.pill{min-height:32px;padding:0 14px;border-radius:8px;cursor:pointer;font-size:13px;font-weight:600;border:1px solid var(--line-3);background:var(--panel-3);color:var(--soft)}
+.pill:hover{border-color:var(--purple)}
+.pill[aria-pressed="true"]{border-color:var(--green);background:#12332A;color:#6EE7B7}
+.cards{display:flex;flex-wrap:wrap;gap:12px}
+.mini{flex:1 1 150px;padding:14px 16px;border:1px solid var(--line);border-radius:12px;background:var(--panel-2)}
+.mini small{display:block;font-size:13px;color:var(--dim)}
+.mini b{display:block;font-weight:600;color:#fff}
+.mini em{font-style:normal;font-size:13px;color:var(--green)}
+.log{padding:16px;border:1px solid var(--line);border-radius:12px;background:var(--bg);font-family:var(--mono);font-size:13px;line-height:1.8;color:var(--muted);overflow-x:auto}
+.log .d{color:var(--dim)} .log .w{color:#fff} .log .g{color:var(--green)} .log .p{color:var(--purple)}
+
+/* chips */
+.chips{display:flex;flex-wrap:wrap;justify-content:center;gap:10px 14px;margin-top:56px;font-family:var(--mono);font-size:14px;color:var(--muted)}
+.chips span{padding:8px 16px;border:1px solid var(--line);border-radius:8px;background:var(--panel)}
+
+/* sections */
+.sec{margin-top:128px}
+.sec-head{display:flex;flex-direction:column;gap:14px;max-width:760px;margin-bottom:40px}
+.eyebrow{font-family:var(--mono);font-size:14px;color:var(--purple);text-transform:uppercase}
+h2{font-size:clamp(30px,4.2vw,44px);line-height:1.1;letter-spacing:-.03em;color:#fff}
+.grid{display:flex;flex-wrap:wrap;gap:20px}
+.feat{flex:1 1 340px;padding:32px;border:1px solid var(--line-2);border-radius:18px;background:linear-gradient(160deg,#171D3D,var(--panel));display:flex;flex-direction:column;gap:16px;transition:border-color .2s,transform .2s}
+.feat:hover{border-color:var(--purple);transform:translateY(-2px)}
+.feat h3{font-size:24px;color:#fff}
+.feat p{color:var(--muted);font-size:16px}
+.feat a{font-weight:600}
+.tile{flex:1 1 240px;padding:24px;border:1px solid var(--line);border-radius:14px;background:var(--panel)}
+.tile b{display:block;font-weight:600;color:#fff;margin-bottom:6px}
+.tile span{color:var(--dim);font-size:15px}
+.stack-tile{flex:1 1 260px}
+.grid + .grid{margin-top:20px}
+
+/* split sections */
+.split{display:flex;flex-wrap:wrap;align-items:center;gap:48px}
+.split.rev{flex-wrap:wrap-reverse}
+.copy{flex:1 1 420px;display:flex;flex-direction:column;gap:20px}
+.copy p{font-size:18px;color:var(--muted)}
+.checks{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:14px;font-size:16px;color:var(--soft)}
+.checks li{display:flex;gap:12px}
+.checks li::before{content:"\2713";color:var(--green);font-weight:700}
+.checks b{color:#fff}
+.panel{flex:1 1 460px;min-width:0;border:1px solid var(--line-2);border-radius:16px;background:var(--panel);overflow:hidden;box-shadow:0 30px 80px rgba(0,0,0,.4)}
+.panel-bar{padding:14px 18px;border-bottom:1px solid var(--line);background:var(--panel-2);display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;font-weight:600;color:#fff}
+.panel-bar .ok{font-family:var(--mono);font-size:13px;font-weight:400;color:var(--green)}
+
+/* waterfall */
+.wf{padding:20px 18px;display:flex;flex-direction:column;gap:12px;font-family:var(--mono);font-size:13px;color:var(--muted)}
+.row{display:flex;align-items:center;gap:12px}
+.row .l{flex:0 0 112px}
+.row .t{flex:0 0 52px;text-align:right}
+.track{flex:1;height:14px;background:var(--panel-3);border-radius:4px;position:relative}
+.track i{position:absolute;top:0;height:14px;border-radius:4px;left:var(--x);width:var(--w);background:var(--c)}
+.alert{margin-top:6px;padding:12px 14px;border:1px solid #5B4A1A;border-radius:10px;background:#1E1A10;color:var(--amber);line-height:1.6}
+
+/* chat */
+.chat{padding:20px 18px;display:flex;flex-direction:column;gap:14px;font-size:15px}
+.me{align-self:flex-end;max-width:85%;padding:12px 16px;border-radius:14px 14px 4px 14px;background:#4B35B8;color:#fff}
+.ai{align-self:flex-start;max-width:92%;padding:14px 16px;border-radius:14px 14px 14px 4px;background:var(--panel-3);color:#DDE1F5;display:flex;flex-direction:column;gap:10px}
+.ai code{font-family:var(--mono);font-size:13px;padding:10px 12px;border-radius:8px;background:var(--bg);color:var(--purple-hi);overflow-x:auto}
+
+/* terminal */
+.term{background:#070A16}
+.term .panel-bar{font-family:var(--mono);font-size:13px;font-weight:400;color:var(--dim)}
+.term-body{padding:20px 20px 24px;font-family:var(--mono);font-size:13.5px;line-height:1.9;color:var(--muted);overflow-x:auto}
+.term-body .ok{color:var(--green)} .term-body .pr{color:var(--purple)} .term-body .w{color:#fff} .term-body .u{color:var(--purple-hi)}
+
+/* environment config */
+.cfg{padding:20px 20px 24px;font-family:var(--mono);font-size:13.5px;line-height:1.8;color:var(--muted);overflow-x:auto;white-space:pre}
+.cfg .k{color:var(--purple-hi)} .cfg .s{color:#6EE7B7} .cfg .d{color:var(--dim)}
+.vs{flex:1 1 300px;padding:28px;border:1px solid var(--line-2);border-radius:18px;background:var(--panel);display:flex;flex-direction:column;gap:12px}
+.vs h3{font-size:22px;color:#fff}
+.vs p{color:var(--muted);font-size:16px}
+.vs.hybrid{border-color:var(--purple);background:linear-gradient(160deg,#241A5E,var(--panel))}
+.vs.hybrid .tag{color:var(--green)}
+.tag{font-family:var(--mono);font-size:13px;color:var(--dim);text-transform:uppercase}
+
+/* audience */
+.aud{flex:1 1 440px;padding:36px;border:1px solid var(--line-2);border-radius:18px;background:var(--panel);display:flex;flex-direction:column;gap:16px}
+.aud h3{font-size:28px;line-height:1.2;color:#fff}
+.aud ul{margin:0;padding:0;list-style:none;display:flex;flex-direction:column;gap:10px;color:var(--muted);font-size:16px}
+
+/* cta */
+.cta{padding:64px 32px;border:1px solid var(--line-3);border-radius:24px;background:linear-gradient(160deg,#241A5E,var(--panel));display:flex;flex-direction:column;align-items:center;text-align:center;gap:22px}
+.cta h2{max-width:720px}
+.cta p{font-size:18px;color:var(--soft);max-width:620px}
+
+/* footer */
+.foot{margin-top:80px;padding-top:32px;padding-bottom:48px;border-top:1px solid #1B2142;display:flex;flex-wrap:wrap;justify-content:space-between;gap:16px;font-size:14px;color:var(--dim)}
+.foot nav{display:flex;flex-wrap:wrap;gap:8px 24px}
+.foot a{color:var(--muted)}
+.foot a:hover{color:#fff}
+
+@media (max-width:640px){
+  .wrap,.shot{padding-left:20px;padding-right:20px}
+  .sec{margin-top:88px}
+  .side{flex:1 1 100%;border-right:0;border-bottom:1px solid var(--line);flex-direction:row;flex-wrap:wrap}
+  .lead{font-size:18px}
+  .feat,.aud{padding:24px}
+}
+@media (prefers-reduced-motion:reduce){*{transition:none!important;scroll-behavior:auto!important}}
+</style>
+</head>
+<body>
+<div class="page">
+<div class="glow"></div>
+
+<header class="wrap nav">
+  <a class="brand" href="#top" aria-label="Rhapsody Server home">
+    <svg width="34" height="34" viewBox="0 0 34 34" fill="none" aria-hidden="true"><rect x="1" y="1" width="32" height="32" rx="9" fill="#141A33" stroke="#2C3563"/><rect x="9" y="8" width="16" height="4" rx="1.5" fill="#9AA3C7"/><rect x="9" y="15" width="16" height="4" rx="1.5" fill="#9AA3C7"/><rect x="9" y="22" width="16" height="4" rx="1.5" fill="#A78BFA"/><circle cx="22" cy="10" r="1" fill="#0A0E1F"/><circle cx="22" cy="17" r="1" fill="#0A0E1F"/><circle cx="22" cy="24" r="1" fill="#0A0E1F"/></svg>
+    <span>Rhapsody <b>Server</b></span>
+  </a>
+  <nav class="links" aria-label="Primary">
+    <a href="#features">Features</a>
+    <a href="#environments">Environments</a>
+    <a href="#profiler">Profiler</a>
+    <a href="#ai">AI</a>
+    <a href="#scaffold">Scaffold</a>
+    <a href="#stack">Stack</a>
+    <a class="btn btn-sm btn-primary" href="#download">Download</a>
+  </nav>
+</header>
+
+<main>
+<section id="top" class="wrap hero">
+  <div class="badge"><span class="dot"></span>Open source &middot; Windows &middot; PHP 7.1 to 8.5</div>
+  <h1>WAMP simplicity. <span>Docker-style</span> environments.</h1>
+  <p class="lead">A modern alternative to WAMP and XAMPP. Install it, add a folder, open a .test address. Then go further than they ever could: pin PHP, MariaDB and the web server per site, commit that setup to Git, and get the same environment on every machine, without containers.</p>
+  <div class="btn-row">
+    <a class="btn btn-primary" href="#download">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"/><path d="M7 11l5 5 5-5"/><path d="M5 20h14"/></svg>
+      Download for Windows
+    </a>
+    <a class="btn btn-ghost" href="#environments">See how environments work</a>
+  </div>
+  <p class="fineprint">Free &middot; Open source &middot; No Docker, no WSL, no virtual machine &middot; Bundled Apache, PHP and MariaDB</p>
+</section>
+
+<div class="shot" aria-label="Rhapsody Server dashboard preview">
+  <div class="win">
+    <div class="win-bar"><i></i><i></i><i></i><span>Rhapsody Server &middot; Dashboard</span></div>
+    <div class="win-body">
+      <div class="side">
+        <div class="on">Services</div>
+        <div>Sites</div>
+        <div>Versions</div>
+        <div>Modules</div>
+        <div class="hi">Profiler</div>
+        <div class="hi">AI Assistant</div>
+        <div>phpMyAdmin</div>
+        <div>Mailbox</div>
+      </div>
+      <div class="main">
+        <div class="main-head">
+          <strong>Services</strong>
+          <div class="pills" id="php-pills" role="group" aria-label="Active PHP version">
+            <small>Active PHP</small>
+                          <button type="button" class="pill" data-php="7.4" aria-pressed="false">7.4</button>
+                          <button type="button" class="pill" data-php="8.1" aria-pressed="false">8.1</button>
+                          <button type="button" class="pill" data-php="8.4" aria-pressed="true">8.4</button>
+                          <button type="button" class="pill" data-php="8.5" aria-pressed="false">8.5</button>
+                      </div>
+        </div>
+        <div class="cards">
+          <div class="mini"><small>Web server</small><b>Apache 2.4</b><em>Running</em></div>
+          <div class="mini"><small>PHP</small><b id="php-label">PHP 8.4</b><em>Active</em></div>
+          <div class="mini"><small>Database</small><b>MariaDB</b><em>Running</em></div>
+          <div class="mini"><small>Cache</small><b>Redis</b><em>Running</em></div>
+        </div>
+        <div class="log">
+          <div><span class="d">GET</span> <span class="w">https://myapp.test/dashboard</span> <span class="g">200</span> <span class="p">84 ms</span></div>
+          <div class="d">&nbsp;&nbsp;&nbsp;7 queries &middot; 12 ms in MariaDB &middot; 1 slow</div>
+          <div><span class="d">GET</span> <span class="w">https://myapp.test/api/users</span> <span class="g">200</span> <span class="p">31 ms</span></div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="wrap chips" aria-label="Included in the stack">
+  <span>Apache</span><span>nginx</span><span>PHP 7.1 &ndash; 8.5</span><span>MariaDB, per site</span><span>Redis</span><span>phpMyAdmin</span><span>SMTP mailer</span><span>.test domains</span><span>rhapsody-server.json</span>
+</div>
+
+<section id="features" class="wrap sec">
+  <div class="sec-head">
+    <div class="eyebrow">What makes it different</div>
+    <h2>Four things you will not find in a classic stack.</h2>
+  </div>
+  <div class="grid">
+    <article class="feat">
+      <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="#A78BFA" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9z"/><path d="M12 12l8-4.5M12 12v9M12 12L4 7.5"/></svg>
+      <h3>Docker-style environments</h3>
+      <p>Pin PHP, MariaDB and the web server for each site and save the choice in rhapsody-server.json. Clone the repo and the setup comes with it. No containers to build.</p>
+      <a href="#environments">How it works &rarr;</a>
+    </article>
+    <article class="feat">
+      <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="#A78BFA" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg>
+      <h3>Built-in profiling</h3>
+      <p>Every request, every SQL query, every page load, measured at the stack level. No framework plugin, no code changes. Works with any app, not just PHP.</p>
+      <a href="#profiler">How it works &rarr;</a>
+    </article>
+    <article class="feat">
+      <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="#A78BFA" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l1.8 4.7L18.5 9.5l-4.7 1.8L12 16l-1.8-4.7L5.5 9.5l4.7-1.8z"/><path d="M19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8z"/></svg>
+      <h3>AI assistant</h3>
+      <p>Ask why a page is slow, why Apache will not start, or why a migration failed. The assistant sees your logs, profiler data and config, then tells you what to change.</p>
+      <a href="#ai">Meet the assistant &rarr;</a>
+    </article>
+    <article class="feat">
+      <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="#A78BFA" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="6" rx="1.5"/><rect x="3" y="14" width="18" height="6" rx="1.5"/><path d="M7 7h.01M7 17h.01"/></svg>
+      <h3>Rhapsody scaffold</h3>
+      <p>Create a Rhapsody PHP project from the dashboard: Composer install, .env, database, migrations and a .test domain, wired up and ready to open.</p>
+      <a href="#scaffold">See the scaffold &rarr;</a>
+    </article>
+  </div>
+  <div class="grid">
+    <div class="tile"><b>Still simple</b><span>A tray app and a web dashboard, started in seconds. No YAML, no images, no terminal required.</span></div>
+    <div class="tile"><b>Versions per site</b><span>Seven PHP versions, several MariaDB series and Apache or nginx, each chosen per site from a dropdown.</span></div>
+    <div class="tile"><b>Modules page</b><span>Toggle PHP extensions and Apache modules from the dashboard, no php.ini hunting.</span></div>
+    <div class="tile"><b>Batteries included</b><span>Latest Apache, PHP and MariaDB bundled in the installer. Nothing to fetch on first run.</span></div>
+  </div>
+</section>
+
+<section id="environments" class="wrap sec">
+  <div class="sec-head">
+    <div class="eyebrow">Hybrid by design</div>
+    <h2>The simplicity of a classic stack. The reproducibility of Docker.</h2>
+    <p style="font-size:18px;color:var(--muted)">WAMP and XAMPP are easy but give every project the same PHP, the same database and the same web server. Docker fixes that, at the cost of images, compose files and a heavier setup. Rhapsody Server gives you the part of Docker that matters for local development, and keeps the simple part of WAMP.</p>
+  </div>
+  <div class="grid">
+    <div class="vs">
+      <div class="tag">Classic stacks</div>
+      <h3>WAMP and XAMPP</h3>
+      <p>Easy to start. One global PHP, one database, one web server, so every project has to agree, and &ldquo;works on my machine&rdquo; is a matter of luck.</p>
+    </div>
+    <div class="vs hybrid">
+      <div class="tag">Rhapsody Server</div>
+      <h3>Both, in one tray app</h3>
+      <p>Click-to-start services and automatic .test domains, plus a different PHP, MariaDB and web server for each project, saved with the code.</p>
+    </div>
+    <div class="vs">
+      <div class="tag">Containers</div>
+      <h3>Docker</h3>
+      <p>Reproducible and portable, but you write the images and the compose file, and Windows needs a virtual machine behind it.</p>
+    </div>
+  </div>
+  <div class="split" style="margin-top:56px">
+    <div class="copy">
+      <h2 style="font-size:clamp(26px,3.4vw,36px)">Pin it per site. Commit it. Done.</h2>
+      <ul class="checks">
+        <li><span><b>PHP per site.</b> Seven versions side by side, plus php and composer in your terminal that follow the project folder you are in.</span></li>
+        <li><span><b>MariaDB per site.</b> A site on another version gets its own server, port and databases, with an optional one-click copy when you switch.</span></li>
+        <li><span><b>Web server per site.</b> Serve one project with nginx and another with Apache, on the same address and the same trusted HTTPS.</span></li>
+        <li><span><b>Setup that travels.</b> Save config writes rhapsody-server.json. A teammate adds the folder and gets the same PHP, extensions, database and server. Anything their machine cannot match is reported, not silently ignored.</span></li>
+      </ul>
+    </div>
+    <div class="panel term" aria-label="Example rhapsody-server.json">
+      <div class="panel-bar"><span>rhapsody-server.json</span><span class="ok">committed to Git</span></div>
+<div class="cfg">{
+  <span class="k">"php"</span>: <span class="s">"8.4"</span>,
+  <span class="k">"extensions"</span>: [<span class="s">"gd"</span>, <span class="s">"intl"</span>, <span class="s">"redis"</span>],
+  <span class="k">"db"</span>: { <span class="k">"engine"</span>: <span class="s">"mariadb"</span>, <span class="k">"version"</span>: <span class="s">"10.6"</span> },
+  <span class="k">"web"</span>: { <span class="k">"server"</span>: <span class="s">"apache"</span> },
+  <span class="k">"https"</span>: true
+}
+<span class="d">// same setup on every machine that opens this project</span></div>
+    </div>
+  </div>
+</section>
+
+<section id="profiler" class="wrap sec">
+  <div class="split">
+    <div class="copy">
+      <div class="eyebrow">Profiler</div>
+      <h2>See where every millisecond goes.</h2>
+      <p>Rhapsody Server sits between your app and the database and alongside the web server, so it can profile any stack you run on it, with nothing to install in your code.</p>
+      <ul class="checks">
+        <li><span><b>SQL capture for any client.</b> A passive MariaDB proxy logs queries from PHP, Node, Python or a GUI.</span></li>
+        <li><span><b>Request and response cycles.</b> Status, timing and the queries each request triggered.</span></li>
+        <li><span><b>Frontend performance.</b> Page load times and Web Vitals reported back from the browser.</span></li>
+        <li><span><b>Deep dives on demand.</b> Xdebug profiling and an optional Lighthouse run from the dashboard.</span></li>
+      </ul>
+    </div>
+    <div class="panel" aria-label="Example request waterfall">
+      <div class="panel-bar"><span>GET /orders/142</span><span class="ok">200 &middot; 212 ms</span></div>
+      <div class="wf">
+                          <div class="row">
+            <span class="l">Web server</span>
+            <div class="track"><i style="--x:0%;--w:6%;--c:#6366F1"></i></div>
+            <span class="t">8 ms</span>
+          </div>
+                  <div class="row">
+            <span class="l">PHP</span>
+            <div class="track"><i style="--x:6%;--w:34%;--c:#8B5CF6"></i></div>
+            <span class="t">71 ms</span>
+          </div>
+                  <div class="row">
+            <span class="l">SELECT orders</span>
+            <div class="track"><i style="--x:12%;--w:5%;--c:#34D399"></i></div>
+            <span class="t">9 ms</span>
+          </div>
+                  <div class="row">
+            <span class="l">SELECT items</span>
+            <div class="track"><i style="--x:18%;--w:30%;--c:#F59E0B"></i></div>
+            <span class="t" style="color:var(--amber)">64 ms</span>
+          </div>
+                  <div class="row">
+            <span class="l">Render</span>
+            <div class="track"><i style="--x:50%;--w:22%;--c:#8B5CF6"></i></div>
+            <span class="t">47 ms</span>
+          </div>
+                  <div class="row">
+            <span class="l">Browser paint</span>
+            <div class="track"><i style="--x:72%;--w:28%;--c:#38BDF8"></i></div>
+            <span class="t">60 ms</span>
+          </div>
+                <div class="alert">Slow query: SELECT * FROM order_items WHERE order_id = 142. No index on order_id.</div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="ai" class="wrap sec">
+  <div class="split rev">
+    <div class="panel" aria-label="Example AI assistant conversation">
+      <div class="panel-bar" style="justify-content:flex-start;gap:10px">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#A78BFA" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l1.8 4.7L18.5 9.5l-4.7 1.8L12 16l-1.8-4.7L5.5 9.5l4.7-1.8z"/></svg>
+        AI Assistant
+      </div>
+      <div class="chat">
+        <div class="me">Why is /orders/142 so slow?</div>
+        <div class="ai">
+          <span>One query accounts for 64 ms of the 212 ms request. It filters order_items by order_id, and that column has no index.</span>
+          <code>ALTER TABLE order_items ADD INDEX (order_id);</code>
+          <span>Add it as a Phinx migration so it ships with the project.</span>
+        </div>
+        <div class="me">Apache will not start after I enabled mod_rewrite.</div>
+        <div class="ai"><span>The error log shows port 80 already in use by another process. Stop it or move Apache to another port from the Services page.</span></div>
+      </div>
+    </div>
+    <div class="copy">
+      <div class="eyebrow">AI assistant</div>
+      <h2>An assistant that actually sees your stack.</h2>
+      <p>Generic chatbots guess. This one reads your service logs, profiler traces, vhosts and PHP config before it answers, so the advice fits the machine in front of you.</p>
+      <ul class="checks">
+        <li><span><b>Explain slow requests</b> using real query and timing data.</span></li>
+        <li><span><b>Diagnose service failures</b> from Apache, nginx, PHP and MariaDB logs.</span></li>
+        <li><span><b>Suggest config changes</b> for modules, extensions and vhosts, for you to apply.</span></li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<section id="scaffold" class="wrap sec">
+  <div class="split">
+    <div class="copy">
+      <div class="eyebrow">Rhapsody scaffold</div>
+      <h2>From empty folder to running app in one click.</h2>
+      <p>Pick a name and a PHP version. Rhapsody Server creates the project from the Rhapsody skeleton, configures it, and serves it on its own .test domain.</p>
+      <ul class="checks">
+        <li><span>Composer create-project, run for you</span></li>
+        <li><span>.env generated with APP_URL, APP_KEY, database, mail and Redis settings</span></li>
+        <li><span>Database created and migrations run</span></li>
+        <li><span>Virtual host and .test domain added to the active web server</span></li>
+      </ul>
+    </div>
+    <div class="panel term" aria-label="Example scaffold output">
+      <div class="panel-bar"><span>New Rhapsody project</span></div>
+      <div class="term-body">
+        <div><span class="pr">$</span> composer create-project arout/rhapsody-app myapp</div>
+        <div><span class="ok">&#10003;</span> Project created</div>
+        <div><span class="ok">&#10003;</span> .env written</div>
+        <div><span class="ok">&#10003;</span> Database myapp created</div>
+        <div><span class="ok">&#10003;</span> Migrations applied</div>
+        <div><span class="ok">&#10003;</span> Vhost added, Apache reloaded</div>
+        <div class="w" style="margin-top:10px">Ready at <span class="u">https://myapp.test</span></div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="stack" class="wrap sec">
+  <div class="sec-head">
+    <div class="eyebrow">The stack</div>
+    <h2>Everything you expect, ready on day one.</h2>
+  </div>
+  <div class="grid">
+    <div class="tile stack-tile"><b>Web servers</b><span>Apache and nginx. Pick a default from the Services tab, or pin each site to the one it needs.</span></div>
+    <div class="tile stack-tile"><b>PHP 7.1 to 8.5</b><span>7.1, 7.4, 8.0, 8.1, 8.3, 8.4 and 8.5. Legacy projects and current ones side by side.</span></div>
+    <div class="tile stack-tile"><b>MariaDB and phpMyAdmin</b><span>Run several MariaDB versions side by side, one per site, all reachable from one phpMyAdmin.</span></div>
+    <div class="tile stack-tile"><b>Redis</b><span>Cache and queue backend for your apps, started with one toggle.</span></div>
+    <div class="tile stack-tile"><b>SMTP mailer</b><span>Catch outgoing mail locally and read it in the built-in mailbox.</span></div>
+    <div class="tile stack-tile"><b>.test domains</b><span>Every site gets a clean local domain. Add one with a native folder picker.</span></div>
+  </div>
+</section>
+
+<section class="wrap sec">
+  <div class="grid">
+    <div class="aud">
+      <div class="eyebrow">For web developers</div>
+      <h3>Stop guessing, start measuring.</h3>
+      <ul>
+        <li>Profile SQL and requests without touching your code</li>
+        <li>Match production: the PHP, MariaDB and web server you actually deploy to</li>
+        <li>Hand a teammate a repo that sets up its own environment</li>
+      </ul>
+    </div>
+    <div class="aud">
+      <div class="eyebrow">For system admins</div>
+      <h3>Full control, no mystery config.</h3>
+      <ul>
+        <li>See each service, its version and its logs in one place</li>
+        <li>Toggle Apache modules and PHP extensions from a UI, or pin them in a file</li>
+        <li>Open source, with the code and your site folders one click away</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<section id="download" class="wrap sec">
+  <div class="cta">
+    <h2>Keep it simple. Make it reproducible.</h2>
+    <p>Free, open source and made for Windows. Install it, add a site, and watch your first request in the profiler.</p>
+    <div class="btn-row">
+      <a class="btn btn-white" href="https://rhapsodyframework.com/storage/RhapsodyServer-Setup.exe">Download installer</a>
+      <a class="btn btn-outline" href="https://github.com/arout77/Rhapsody-Server">View source</a>
+    </div>
+    <span class="fineprint">Windows 10 and 11</span>
+  </div>
+</section>
+</main>
+
+<footer class="wrap foot">
+  <div>Rhapsody Server &middot; Open source local development stack</div>
+  <nav aria-label="Footer">
+    <a href="#features">Features</a>
+    <a href="#environments">Environments</a>
+    <a href="#profiler">Profiler</a>
+    <a href="#ai">AI</a>
+    <a href="#scaffold">Scaffold</a>
+  </nav>
+</footer>
+</div>
+
+<script>
+(function () {
+  var pills = document.querySelectorAll('#php-pills .pill');
+  var label = document.getElementById('php-label');
+  pills.forEach(function (b) {
+    b.addEventListener('click', function () {
+      pills.forEach(function (p) { p.setAttribute('aria-pressed', p === b ? 'true' : 'false'); });
+      label.textContent = 'PHP ' + b.getAttribute('data-php');
+    });
+  });
+})();
+</script>
+</body>
+</html>

@@ -24,7 +24,7 @@ public sealed class Installer
 
     public string DirOf(Package p) => _paths.ComponentDir(p.Id, p.Series);
     public string PathOf(Package p) => Path.Combine(DirOf(p), p.Exe);
-    public bool IsInstalled(Package p) => File.Exists(PathOf(p));
+    public bool IsInstalled(Package p) => Util.RealFile(PathOf(p));
 
     public async Task<string> EnsureAsync(Package p, IProgress<string>? progress = null, CancellationToken ct = default)
     {
@@ -36,20 +36,45 @@ public sealed class Installer
     {
         var dest = DirOf(p);
         var label = $"{p.Name} {p.Version}";
+        if (p.Kind == PackageKind.System) { LinkSystem(p, dest); return; }
         var source = await ObtainAsync(p, label, progress, ct);
 
-        if (p.Kind == PackageKind.Zip)
+        if (p.Kind is PackageKind.Zip or PackageKind.TarGz)
         {
             progress?.Report($"Unpacking {label}...");
-            ExtractFlatten(source, dest, p.InnerRoot);
+            ExtractFlatten(source, dest, p.InnerRoot, p.Kind);
         }
         else
         {
             Directory.CreateDirectory(dest);
-            File.Copy(source, Path.Combine(dest, p.FileName!), overwrite: true);
+            var target = Path.Combine(dest, p.FileName!);
+            File.Copy(source, target, overwrite: true);
+            if (!OperatingSystem.IsWindows())
+                File.SetUnixFileMode(target, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute | UnixFileMode.GroupRead | UnixFileMode.GroupExecute | UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
         }
         if (!File.Exists(Path.Combine(dest, p.Exe)))
             throw new InvalidOperationException($"{label} unpacked, but {p.Exe} was not found in {dest}");
+    }
+
+    /// <summary>
+    /// Linux: the distro already installed this. A folder of symlinks to its files stands in for the unpacked download, so the rest of the
+    /// app finds bin/{id}/{series}/{Exe} the same way on every OS. A link's name may contain folders (conf/mime.types).
+    /// </summary>
+    public static void LinkSystem(Package p, string dest)
+    {
+        if (p.Links == null || p.Links.Count == 0) throw new InvalidOperationException($"{p.Name} {p.Version} has no system files to link.");
+        if (Directory.Exists(dest)) Directory.Delete(dest, true);
+        Directory.CreateDirectory(dest);
+        foreach (var (name, target) in p.Links)
+        {
+            var link = Path.Combine(dest, name);
+            Directory.CreateDirectory(Path.GetDirectoryName(link)!);
+            File.CreateSymbolicLink(link, target);
+        }
+        if (!Util.RealFile(Path.Combine(dest, p.Exe)))
+            throw new InvalidOperationException(p.Id == "php"
+                ? Stack.MissingSystemMessage("php", p.Series)
+                : $"{p.Name} {p.Version}: {p.Exe} doesn't point at a real file ({p.Links.GetValueOrDefault(p.Exe)}).");
     }
 
     async Task<string> ObtainAsync(Package p, string label, IProgress<string>? progress, CancellationToken ct)
@@ -117,12 +142,19 @@ public sealed class Installer
         File.Move(part, target, overwrite: true);
     }
 
-    public static void ExtractFlatten(string zip, string dest, string? innerRoot = null)
+    public static void ExtractFlatten(string zip, string dest, string? innerRoot = null, PackageKind kind = PackageKind.Zip)
     {
         var tmp = dest + ".extracting";
         if (Directory.Exists(tmp)) Directory.Delete(tmp, true);
         Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
-        ZipFile.ExtractToDirectory(zip, tmp);
+        if (kind == PackageKind.TarGz)
+        {
+            Directory.CreateDirectory(tmp);
+            using var fs = File.OpenRead(zip);
+            using var gz = new System.IO.Compression.GZipStream(fs, System.IO.Compression.CompressionMode.Decompress);
+            System.Formats.Tar.TarFile.ExtractToDirectory(gz, tmp, overwriteFiles: true);   // keeps the Unix execute bits
+        }
+        else ZipFile.ExtractToDirectory(zip, tmp);
 
         var root = tmp;
         if (innerRoot != null && Directory.Exists(Path.Combine(tmp, innerRoot)))

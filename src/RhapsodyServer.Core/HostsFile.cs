@@ -3,7 +3,7 @@ using System.Diagnostics;
 namespace RhapsodyServer.Core;
 
 /// <summary>
-/// Keeps a single marked block in the Windows hosts file. Everything outside the block is never touched.
+/// Keeps a single marked block in the hosts file (Windows, or /etc/hosts on Linux). Everything outside the block is never touched.
 /// Needs write access once: GrantCurrentUserAccessAsync does one UAC prompt, after which no further elevation is needed.
 /// </summary>
 public static class HostsFile
@@ -11,8 +11,7 @@ public static class HostsFile
     public const string Begin = "# >>> Rhapsody Server (managed block, do not edit)";
     public const string End = "# <<< Rhapsody Server";
 
-    public static string DefaultPath =>
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "drivers", "etc", "hosts");
+    public static string DefaultPath => Platform.HostsPath();
 
     public static string Merge(string existing, IEnumerable<string> domains)
     {
@@ -80,15 +79,9 @@ public static class HostsFile
     public static async Task GrantCurrentUserAccessAsync(string? path = null)
     {
         path ??= DefaultPath;
-        var user = $"{Environment.UserDomainName}\\{Environment.UserName}";
-        var psi = new ProcessStartInfo("icacls", $"\"{path}\" /grant \"{user}:M\"")
-        {
-            UseShellExecute = true,
-            Verb = "runas",
-            WindowStyle = ProcessWindowStyle.Hidden
-        };
-        using var p = Process.Start(psi) ?? throw new InvalidOperationException("Could not start icacls");
-        await p.WaitForExitAsync();
-        if (p.ExitCode != 0) throw new InvalidOperationException($"icacls failed with code {p.ExitCode}");
+        var cmd = Platform.HostsGrantCommand(path, Environment.UserName, setfaclAvailable: Platform.IsWindows || Platform.ProgramExists("setfacl"));
+        if (!Platform.IsWindows && !Platform.ProgramExists(cmd.Exe))
+            throw new InvalidOperationException("pkexec isn't installed. Run this once in a terminal instead:  sudo setfacl -m u:" + Environment.UserName + ":rw " + path);
+        await Platform.RunElevatedAsync(cmd);
     }
 }

@@ -12,6 +12,12 @@ public sealed class Site
     public string PublicDir { get; set; } = "";       // docroot relative to Root ("" = the project folder itself)
     public string Php { get; set; } = "8.3";          // PHP branch
     public bool Https { get; set; } = true;
+    /// <summary>MariaDB series this site's databases live on (e.g. "10.6"). Blank = follow the default MariaDB.</summary>
+    public string Db { get; set; } = "";
+    /// <summary>Web server this site is pinned to: "nginx" or "apache". Blank = whichever server is the default.</summary>
+    public string Server { get; set; } = "";
+    /// <summary>Background processes (queue worker, scheduler) that run while this site is served.</summary>
+    public List<SiteWorker> Workers { get; set; } = new();
 
     /// <summary>
     /// What the user types in the "public folder" box. Blank, "/" and "." all mean "serve the project folder itself"
@@ -45,6 +51,8 @@ public sealed class Settings
 
     public int HttpPort { get; set; } = 80;
     public int HttpsPort { get; set; } = 443;
+    /// <summary>Local port of the second web server, used only while some site is pinned to the server that isn't the default.</summary>
+    public int WebBackPort { get; set; } = 8081;
     public int MariaDbPort { get; set; } = 3306;
     public int RedisPort { get; set; } = 6379;
     public int SmtpPort { get; set; } = 1025;
@@ -71,6 +79,19 @@ public sealed class Settings
     /// <summary>Template hints also mark blocks, not only whole templates.</summary>
     public bool TemplateHintBlocks { get; set; }
 
+    /// <summary>Sites the person chose to open from other devices on the same network (a phone, say). Off for every site until switched on.</summary>
+    public List<string> SharedSites { get; set; } = new();
+    /// <summary>The network port each shared site is reachable on. Assigned once per site, then kept, so a saved link or QR code keeps working.</summary>
+    public Dictionary<string, int> SharePorts { get; set; } = new();
+    /// <summary>First port handed out to shared sites. Each site takes the next free one (this many, at most <see cref="LanShare.PortCount"/>).</summary>
+    public int SharePortStart { get; set; } = 8180;
+    /// <summary>Ask for a user name and password before showing a shared site. Applies to every shared site.</summary>
+    public bool SharePasswordOn { get; set; }
+    /// <summary>The password for shared sites (user name is <see cref="LanShare.User"/>). Made once; it only guards a development site on your own network.</summary>
+    public string SharePassword { get; set; } = "";
+    /// <summary>Windows: the firewall rule that lets the network reach the shared ports has been added.</summary>
+    public bool ShareFirewallDone { get; set; }
+
     /// <summary>The optional AI helper ("Explain this error"). Off until the person turns it on.</summary>
     public Ai.AiSettings Ai { get; set; } = new();
 
@@ -79,6 +100,9 @@ public sealed class Settings
 
     /// <summary>Which installed series is active for apache / nginx / mariadb (PHP uses DefaultPhp).</summary>
     public Dictionary<string, string> Active { get; set; } = new();
+
+    /// <summary>Port of each extra MariaDB server (a series that a site chose which isn't the default). Assigned once, then kept.</summary>
+    public Dictionary<string, int> DbInstancePorts { get; set; } = new();
 
     public bool CaInstalled { get; set; }
     public string PmaSecret { get; set; } = "";

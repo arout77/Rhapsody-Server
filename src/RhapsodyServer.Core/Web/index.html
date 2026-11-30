@@ -166,8 +166,14 @@ td.fw { min-width: 12.5rem; white-space: nowrap; }
 .sitegroup td.path { min-width: 11rem; }
 .sitegroup td.act { min-width: 16rem; white-space: normal; }
 .sitegroup td.act .btn { margin: .15rem .1rem; }
+.sharebox { display: grid; gap: .8rem; justify-items: center; }
+.sharebox canvas { width: 15rem; height: 15rem; border-radius: 8px; image-rendering: pixelated; background: #fff; }
+.sharebox .shareurl { word-break: break-all; text-align: center; }
+.sharebox .shareopts { display: grid; gap: .5rem; width: 100%; }
+.sharebox label { display: flex; align-items: center; gap: .5rem; }
 .sitegroup td:first-child { white-space: nowrap; }
-.sitegroup .table-wrap { width: max-content; }
+.sitegroup .wkrow { display: grid; grid-template-columns: 8rem minmax(0, 1fr) auto auto auto; gap: .5rem; align-items: center; margin-bottom: .5rem; }
+.table-wrap { width: max-content; }
 .fwcell { display: grid; gap: .25rem; justify-items: start; }
 .fwbtns { display: flex; gap: .35rem; flex-wrap: wrap; }
 .quick { margin-top: 1.4rem; display: flex; gap: 1.2rem; flex-wrap: wrap; }
@@ -197,7 +203,7 @@ td.fw { min-width: 12.5rem; white-space: nowrap; }
 .mod-tools input[type="search"] { flex: 1 1 14rem; }
 
 /* sites */
-.table-wrap { overflow-x: auto; background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); }
+.table-wrap { overflow-x: auto; background: light-dark(var(--panel), color-mix(in oklab, var(--panel) 90%, white)); border: 1px solid var(--line); border-radius: var(--radius); }
 table { border-collapse: collapse; width: 100%; }
 th { text-align: left; font-weight: 600; font-size: .8125rem; color: var(--muted); padding: .6rem .9rem; border-bottom: 1px solid var(--line); }
 td { padding: .6rem .9rem; border-bottom: 1px solid var(--line); vertical-align: middle; }
@@ -630,6 +636,29 @@ button.log-row:hover { background: var(--hover); }
   </div>
 </dialog>
 
+<dialog id="dlgShare" aria-labelledby="tShare">
+  <div class="body">
+    <h2 id="tShare">Open this site from your phone</h2>
+    <div id="shareBody"></div>
+    <div class="row-end">
+      <button class="btn" type="button" id="shareClose">Close</button>
+    </div>
+  </div>
+</dialog>
+
+<dialog id="dlgWorkers" class="wide" aria-labelledby="tWorkers">
+  <div class="body">
+    <h2 id="tWorkers">Background workers</h2>
+    <p class="hint muted small" id="workersWhere"></p>
+    <div id="workersBody"></div>
+    <div class="row-end">
+      <button class="btn" type="button" id="workersAdd">Add worker</button>
+      <button class="btn" type="button" id="workersClose">Cancel</button>
+      <button class="btn primary" type="button" id="workersSave">Save</button>
+    </div>
+  </div>
+</dialog>
+
 <dialog id="dlgExisting" aria-labelledby="t2">
   <form method="dialog" id="fExisting">
     <h2 id="t2">Add an existing folder</h2>
@@ -837,7 +866,18 @@ button.log-row:hover { background: var(--hover); }
     if (route() === 'versions') loadVersions();
     if (route() === 'profiler') { loadProfile(); loadTools(); }
     if (route() === 'modules') loadModules();
+    if (route() === 'services' || route() === 'versions') loadSys();
     render();
+  }
+
+  // Linux only: what the distro still has to install, and its services that are using our ports.
+  let SYS = null, sysLoading = false;
+  async function loadSys() {
+    if (sysLoading || !S || !S.linux) return;
+    sysLoading = true;
+    try { SYS = await api('GET', '/api/system/setup'); } catch (e) { SYS = { available: false }; }
+    sysLoading = false;
+    if (route() === 'services' || route() === 'versions') render();
   }
 
   async function loadVersions() {
@@ -873,6 +913,26 @@ button.log-row:hover { background: var(--hover); }
         : h('span', { class: 'muted small' }, 'Automatic'));
   }
 
+  function sysCard() {
+    if (!S || !S.linux) return null;
+    if (SYS === null) { loadSys(); return null; }
+    if (!SYS.available) return null;
+    const miss = SYS.missing || [], conf = SYS.conflicts || [];
+    if (!miss.length && !conf.length) return null;
+    const rows = [];
+    if (miss.length) rows.push(h('div', { class: 'notice warn' },
+      h('span', {}, h('strong', {}, 'Missing from this computer: '), miss.join(', '), '. ',
+        SYS.canInstall ? 'Install them in one step. They are kept switched off, because Rhapsody Server runs its own copies.'
+          : 'Install them with your package manager.', SYS.manualCommand ? h('span', { class: 'mono small' }, ' ' + SYS.manualCommand) : null),
+      SYS.canInstall ? h('button', { class: 'btn sm primary', disabled: busy(), onclick: () => act(() => api('POST', '/api/system/setup')) }, 'Set up this computer') : null));
+    if (conf.length) rows.push(h('div', { class: 'notice warn' },
+      h('span', {}, h('strong', {}, 'Running on the same ports: '), conf.join(', '), '. Rhapsody Server can’t start its own copies until these are stopped.'),
+      h('button', { class: 'btn sm primary', disabled: busy(), onclick: async () => {
+        if (await confirmBox('Stop system services?', `This stops ${conf.join(', ')} and keeps them from starting at login. Rhapsody Server runs its own copies. Anything else on this computer that uses them will stop working until you turn them back on with systemctl.`, 'Stop them', false))
+          act(() => api('POST', '/api/system/conflicts')); } }, 'Stop system services')));
+    return h('div', {}, ...rows);
+  }
+
   function viewServices() {
     const anyOn = S.services.some(s => s.toggleable && (s.state === 'running' || s.state === 'starting'));
     return h('div', {},
@@ -881,6 +941,7 @@ button.log-row:hover { background: var(--hover); }
           h('button', { class: 'btn go', disabled: busy(), onclick: () => act(() => api('POST', '/api/services/start-all')) }, 'Start all'),
           h('button', { class: 'btn stop', disabled: busy() || !anyOn, onclick: () => act(() => api('POST', '/api/services/stop-all')) }, 'Stop all'))),
       h('p', { class: 'lede muted' }, 'Start only what you need. PHP workers start and stop with the web server.'),
+      sysCard(),
       h('div', { class: 'websw' },
         h('span', { class: 'small' }, 'Web server'),
         h('div', { class: 'seg', role: 'group', 'aria-label': 'Web server' },
@@ -896,11 +957,20 @@ button.log-row:hover { background: var(--hover); }
       h('div', { class: 'actions' },
         h('button', { class: 'btn primary', disabled: busy(), onclick: openRhapsody }, 'New Rhapsody site'),
         h('button', { class: 'btn', disabled: busy(), onclick: () => $('#dlgExisting').showModal() }, 'Add existing folder')));
-    const lede = h('p', { class: 'lede muted' }, `Each site gets its own .${S.settings.tld} address, a trusted HTTPS certificate and its own PHP version.`);
+    const lede = h('div', {},
+      h('p', { class: 'lede muted' }, `Each site gets its own .${S.settings.tld} address and a trusted HTTPS certificate, and its own PHP version, MariaDB version and web server, the way a Docker container would, without Docker.`),
+      h('p', { class: 'lede muted' }, 'Save config writes those choices into rhapsody-server.json in the project, so a teammate or a new machine gets the same setup straight from Git: no more \u201cworks on my machine\u201d.'),
+      h('p', { class: 'where' }, h('strong', {}, 'Note: '), 'the Database column only offers ', h('strong', {}, 'Default'),
+        ' until you install other MariaDB versions on the ', h('a', { href: '#/versions' }, 'Versions'), ' page. Apache installs itself the first time a site is pinned to it.'));
     const where = h('p', { class: 'where' }, 'New sites are saved in ', h('span', { class: 'mono' }, S.settings.sitesRoot),
       S.canOpenFolder ? openBtn('sites', null, 'Open folder', 'btn sm') : null, h('a', { href: '#/help' }, 'Where is everything stored?'));
+    const cli = S.cli && S.cli.available ? h('p', { class: 'where' }, 'Terminal: ',
+      h('span', { class: 'mono' }, 'php'), ' and ', h('span', { class: 'mono' }, 'composer'),
+      S.cli.onPath ? ' use the PHP of the project folder you are in (or its .php-version file). ' : ' can use the PHP of the project folder you are in. Turning this on adds a folder to your PATH; open a new terminal afterwards. ',
+      h('button', { class: 'btn sm', type: 'button', disabled: busy(),
+        onclick: () => act(() => api('PUT', '/api/cli', { on: !S.cli.onPath })) }, S.cli.onPath ? 'Turn off' : 'Turn on')) : null;
     if (!S.sites.length) {
-      return h('div', {}, head, lede, where, h('div', { class: 'empty' },
+      return h('div', {}, head, lede, where, cli, h('div', { class: 'empty' },
         h('p', {}, 'No sites yet. Create a Rhapsody site, or point Rhapsody Server at a project folder you already have.'),
         h('button', { class: 'btn primary', onclick: openRhapsody }, 'New Rhapsody site')));
     }
@@ -909,23 +979,31 @@ button.log-row:hover { background: var(--hover); }
       h('td', {}, h('select', { 'aria-label': `PHP version for ${site.domain}`, disabled: busy(),
         onchange: e => act(() => api('PUT', `/api/sites/${site.name}/php`, { php: e.target.value })) },
         S.settings.phpBranches.map(b => h('option', { value: b, selected: b === site.php }, 'PHP ' + b)))),
+      h('td', {}, dbCell(site)),
+      h('td', {}, webCell(site)),
       fw ? h('td', { class: 'fw' }, frameworkCell(site)) : null,
       h('td', { class: 'path', title: site.root }, site.root, site.publicDir ? h('div', { class: 'small' }, 'serves /' + site.publicDir) : null),
       h('td', { class: 'act' },
         S.canOpenFolder ? openBtn('site', site.name, 'Open folder', 'btn sm') : null, ' ',
         site.rhapsody ? h('button', { class: 'btn sm', type: 'button', disabled: busy(), title: 'Run Rhapsody commands for this site: migrations, caches, generators',
           onclick: () => openCommands(site) }, 'Commands') : null, site.rhapsody ? ' ' : null,
+        h('button', { class: 'btn sm', type: 'button', disabled: busy(), title: 'Background processes for this site, such as a queue worker',
+          onclick: () => openWorkers(site) }, site.workers && site.workers.length ? `Workers (${site.workers.length})` : 'Workers'), ' ',
+        h('button', { class: 'btn sm', type: 'button', title: 'Saves this site\u2019s PHP version, extensions, database and web server into rhapsody-server.json in the project, so the same setup follows the code in Git',
+          onclick: () => saveManifest(site) }, 'Save config'), ' ',
+        h('button', { class: 'btn sm' + (site.shared ? ' primary' : ''), type: 'button', disabled: busy(), title: 'Open this site from a phone or another device on your network',
+          onclick: () => openShare(site) }, site.shared ? 'Shared' : 'Share'), ' ',
         h('button', { class: 'btn sm', type: 'button', title: 'Asks the web server for this site and shows what came back, plus the web server and PHP error logs',
           onclick: e => checkSite(site, e.currentTarget) }, 'Test'), ' ',
         h('button', { class: 'btn sm quiet danger', disabled: busy(), onclick: () => removeSite(site) }, 'Remove')));
     const table = (rows, fw) => h('div', { class: 'table-wrap' },
-      h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Address'), h('th', {}, 'PHP'), fw ? h('th', {}, 'Framework') : null, h('th', {}, 'Folder'), h('th', {}))), h('tbody', {}, rows)));
+      h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Address'), h('th', {}, 'PHP'), h('th', {}, 'Database'), h('th', {}, 'Web server'), fw ? h('th', {}, 'Framework') : null, h('th', {}, 'Folder'), h('th', {}))), h('tbody', {}, rows)));
     const rh = S.sites.filter(x => x.rhapsody), other = S.sites.filter(x => !x.rhapsody);
     rh.forEach(x => { if (!UPD[x.name]) checkUpdate(x, false); });
     const group = (title, note, list, fw) => list.length ? h('section', { class: 'sitegroup' },
       h('h2', {}, title, h('span', { class: 'count' }, String(list.length))), note ? h('p', { class: 'muted small' }, note) : null,
       table(list.map(x => siteRow(x, fw)), fw)) : null;
-    return h('div', {}, head, lede, where,
+    return h('div', {}, head, lede, where, cli,
       group('Rhapsody sites', 'Built on the Rhapsody framework. The Framework column shows the installed version and whether a newer one is out.', rh, true),
       group('Other sites', null, other, false));
   }
@@ -964,7 +1042,199 @@ button.log-row:hover { background: var(--hover); }
   }
 
   // ---- Rhapsody commands: buttons for `php rhapsody ...`. The page names a command from the server's list; the server builds the command line.
+  // ---- open a site from a phone: a QR code for the address, and the switches behind it
+  // Small QR code encoder: byte mode, error correction M, versions 1-10 (up to 213 bytes). Returns an array of rows of booleans.
+  function makeQr(text) {
+    const data = Array.from(new TextEncoder().encode(text));
+    const ECC = [0, 10, 16, 26, 18, 24, 16, 18, 22, 22, 26];      // error-correction codewords per block, level M
+    const BLK = [0, 1, 1, 1, 2, 2, 4, 4, 4, 5, 5];                // number of blocks, level M
+    const rawModules = v => {
+      let r = (16 * v + 128) * v + 64;
+      if (v >= 2) { const n = Math.floor(v / 7) + 2; r -= (25 * n - 10) * n - 55; if (v >= 7) r -= 36; }
+      return r;
+    };
+    let ver = 1, dataCap = 0;
+    for (; ver <= 10; ver++) {
+      dataCap = Math.floor(rawModules(ver) / 8) - ECC[ver] * BLK[ver];
+      const countBits = ver < 10 ? 8 : 16;
+      if (4 + countBits + data.length * 8 <= dataCap * 8) break;
+    }
+    if (ver > 10) throw new Error('Too long for the QR code');
+    // data bits
+    const bits = [];
+    const put = (val, len) => { for (let i = len - 1; i >= 0; i--) bits.push((val >>> i) & 1); };
+    put(4, 4); put(data.length, ver < 10 ? 8 : 16); data.forEach(b => put(b, 8));
+    put(0, Math.min(4, dataCap * 8 - bits.length));
+    put(0, (8 - bits.length % 8) % 8);
+    for (let pad = 0xEC; bits.length < dataCap * 8; pad ^= 0xEC ^ 0x11) put(pad, 8);
+    const cw = []; for (let i = 0; i < bits.length; i += 8) cw.push(parseInt(bits.slice(i, i + 8).join(''), 2));
+    // Reed-Solomon over GF(256)
+    const mul = (x, y) => { let z = 0; for (let i = 7; i >= 0; i--) { z = (z << 1) ^ ((z >>> 7) * 0x11D); z ^= ((y >>> i) & 1) * x; } return z; };
+    const rsDiv = (d, deg) => {
+      const gen = new Array(deg).fill(0); gen[deg - 1] = 1; let root = 1;
+      for (let i = 0; i < deg; i++) { for (let j = 0; j < deg; j++) { gen[j] = mul(gen[j], root); if (j + 1 < deg) gen[j] ^= gen[j + 1]; } root = mul(root, 2); }
+      const res = new Array(deg).fill(0);
+      for (const b of d) { const f = b ^ res.shift(); res.push(0); gen.forEach((c, i) => { res[i] ^= mul(c, f); }); }
+      return res;
+    };
+    const nb = BLK[ver], eccLen = ECC[ver], rawCw = Math.floor(rawModules(ver) / 8);
+    const numShort = nb - rawCw % nb, shortLen = Math.floor(rawCw / nb);
+    const blocks = []; let k = 0;
+    for (let i = 0; i < nb; i++) {
+      const dat = cw.slice(k, k + shortLen - eccLen + (i < numShort ? 0 : 1)); k += dat.length;
+      const ecc = rsDiv(dat, eccLen); if (i < numShort) dat.push(0);
+      blocks.push(dat.concat(ecc));
+    }
+    const all = [];
+    for (let i = 0; i < blocks[0].length; i++) blocks.forEach((b, j) => { if (i !== shortLen - eccLen || j >= numShort) all.push(b[i]); });
+    // matrix
+    const size = ver * 4 + 17;
+    const mod = Array.from({ length: size }, () => new Array(size).fill(false));
+    const fn = Array.from({ length: size }, () => new Array(size).fill(false));
+    const set = (x, y, v) => { mod[y][x] = v; fn[y][x] = true; };
+    for (let i = 0; i < size; i++) { set(6, i, i % 2 === 0); set(i, 6, i % 2 === 0); }
+    const finder = (cx, cy) => { for (let dy = -4; dy <= 4; dy++) for (let dx = -4; dx <= 4; dx++) {
+      const d = Math.max(Math.abs(dx), Math.abs(dy)), x = cx + dx, y = cy + dy;
+      if (x >= 0 && x < size && y >= 0 && y < size) set(x, y, d !== 2 && d !== 4); } };
+    finder(3, 3); finder(size - 4, 3); finder(3, size - 4);
+    const aligns = []; if (ver > 1) { const n = Math.floor(ver / 7) + 2, step = ver === 32 ? 26 : Math.ceil((ver * 4 + 4) / (n * 2 - 2)) * 2;
+      const a = [6]; for (let pos = size - 7; a.length < n; pos -= step) a.splice(1, 0, pos); aligns.push(...a); }
+    aligns.forEach((ax, i) => aligns.forEach((ay, j) => {
+      if ((i === 0 && j === 0) || (i === 0 && j === aligns.length - 1) || (i === aligns.length - 1 && j === 0)) return;
+      for (let dy = -2; dy <= 2; dy++) for (let dx = -2; dx <= 2; dx++) set(ax + dx, ay + dy, Math.max(Math.abs(dx), Math.abs(dy)) !== 1); }));
+    const drawFormat = mask => {
+      const d = (0 << 3) | mask;   // level M = 0b00
+      let rem = d; for (let i = 0; i < 10; i++) rem = (rem << 1) ^ ((rem >>> 9) * 0x537);
+      const f = ((d << 10) | rem) ^ 0x5412, bit = i => ((f >>> i) & 1) !== 0;
+      for (let i = 0; i <= 5; i++) set(8, i, bit(i)); set(8, 7, bit(6)); set(8, 8, bit(7)); set(7, 8, bit(8));
+      for (let i = 9; i < 15; i++) set(14 - i, 8, bit(i));
+      for (let i = 0; i < 8; i++) set(size - 1 - i, 8, bit(i));
+      for (let i = 8; i < 15; i++) set(8, size - 15 + i, bit(i));
+      set(8, size - 8, true);
+    };
+    drawFormat(0);
+    if (ver >= 7) {
+      let rem = ver; for (let i = 0; i < 12; i++) rem = (rem << 1) ^ ((rem >>> 11) * 0x1F25);
+      const v = (ver << 12) | rem;
+      for (let i = 0; i < 18; i++) { const b = ((v >>> i) & 1) !== 0, a = size - 11 + i % 3, c = Math.floor(i / 3); set(a, c, b); set(c, a, b); }
+    }
+    // place data
+    let bi = 0;
+    for (let right = size - 1; right >= 1; right -= 2) {
+      if (right === 6) right = 5;
+      for (let vert = 0; vert < size; vert++) for (let j = 0; j < 2; j++) {
+        const x = right - j, up = ((right + 1) & 2) === 0, y = up ? size - 1 - vert : vert;
+        if (!fn[y][x] && bi < all.length * 8) { mod[y][x] = ((all[bi >>> 3] >>> (7 - (bi & 7))) & 1) !== 0; bi++; }
+      }
+    }
+    const masks = [(x, y) => (x + y) % 2 === 0, (x, y) => y % 2 === 0, (x, y) => x % 3 === 0, (x, y) => (x + y) % 3 === 0,
+      (x, y) => (Math.floor(x / 3) + Math.floor(y / 2)) % 2 === 0, (x, y) => x * y % 2 + x * y % 3 === 0,
+      (x, y) => (x * y % 2 + x * y % 3) % 2 === 0, (x, y) => ((x + y) % 2 + x * y % 3) % 2 === 0];
+    const applyMask = m => { for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) if (!fn[y][x] && masks[m](x, y)) mod[y][x] = !mod[y][x]; };
+    const penalty = () => {
+      let p = 0;
+      const runs = line => { let s = 0, run = 1; for (let i = 1; i <= line.length; i++) { if (i < line.length && line[i] === line[i - 1]) run++; else { if (run >= 5) s += run - 2; run = 1; } } return s; };
+      for (let y = 0; y < size; y++) p += runs(mod[y]);
+      for (let x = 0; x < size; x++) p += runs(mod.map(r => r[x]));
+      for (let y = 0; y < size - 1; y++) for (let x = 0; x < size - 1; x++) { const c = mod[y][x]; if (c === mod[y][x + 1] && c === mod[y + 1][x] && c === mod[y + 1][x + 1]) p += 3; }
+      const pat = [1, 0, 1, 1, 1, 0, 1].map(Boolean);
+      const finderLike = line => { let s = 0; for (let i = 0; i + 7 <= line.length; i++) {
+        if (!pat.every((b, j) => line[i + j] === b)) continue;
+        const before = i >= 4 && [1, 2, 3, 4].every(d => !line[i - d]), after = i + 11 <= line.length && [7, 8, 9, 10].every(d => !line[i + d]);
+        if (before || after) s += 40; } return s; };
+      for (let y = 0; y < size; y++) p += finderLike(mod[y]);
+      for (let x = 0; x < size; x++) p += finderLike(mod.map(r => r[x]));
+      let dark = 0; mod.forEach(r => r.forEach(c => { if (c) dark++; }));
+      p += Math.floor(Math.abs(dark * 20 - size * size * 10) / (size * size)) * 10;   // (approximately) 10 points per 5% away from half dark
+      return p;
+    };
+    let best = 0, bestP = Infinity;
+    for (let m = 0; m < 8; m++) { applyMask(m); drawFormat(m); const p = penalty(); if (p < bestP) { best = m; bestP = p; } applyMask(m); }
+    applyMask(best); drawFormat(best);
+    return mod;
+  }
+
+  const SH = { site: null, addr: '' };
+  function openShare(site) { SH.site = site; paintShare(); $('#dlgShare').showModal(); }
+  function drawQr(canvas, text) {
+    const m = makeQr(text), q = 4, px = 8, n = m.length + 2 * q;
+    canvas.width = canvas.height = n * px;
+    const g = canvas.getContext('2d');
+    g.fillStyle = '#fff'; g.fillRect(0, 0, canvas.width, canvas.height);
+    g.fillStyle = '#000';
+    m.forEach((row, y) => row.forEach((on, x) => { if (on) g.fillRect((x + q) * px, (y + q) * px, px, px); }));
+  }
+  function paintShare() {
+    const site = (S && S.sites.find(x => x.name === SH.site.name)) || SH.site;
+    SH.site = site;
+    $('#tShare').textContent = 'Open ' + site.domain + ' from your phone';
+    const sh = (S && S.share) || { addresses: [], passwordOn: false, user: 'dev', password: '' };
+    const body = $('#shareBody');
+    if (!site.shared) {
+      body.replaceChildren(h('div', { class: 'sharebox' },
+        h('p', {}, 'This gives ', h('b', {}, site.domain), ' a second address that phones and other computers on your Wi-Fi or office network can open. It is plain HTTP (a phone doesn\u2019t trust the local certificate), only reachable from private networks, never from the internet.'),
+        h('p', { class: 'muted small' }, 'While it is on, anyone on your network who has the link can open this site, so switch it off when you\u2019re done, or ask for a password. On Windows you\u2019ll be asked for administrator permission once, to let the network reach it.'),
+        h('button', { class: 'btn primary', type: 'button', disabled: busy(), onclick: async () => { await act(() => api('PUT', `/api/sites/${encodeURIComponent(site.name)}/share`, { on: true })); paintShare(); } }, 'Turn on sharing')));
+      return;
+    }
+    if (!sh.addresses.length) {
+      body.replaceChildren(h('div', { class: 'sharebox' },
+        h('p', {}, 'Sharing is on, but this computer isn\u2019t connected to a home or office network right now, so there is no address to open. Connect to Wi-Fi or a cable and reopen this window.'),
+        h('button', { class: 'btn', type: 'button', disabled: busy(), onclick: async () => { await act(() => api('PUT', `/api/sites/${encodeURIComponent(site.name)}/share`, { on: false })); paintShare(); } }, 'Stop sharing')));
+      return;
+    }
+    if (!sh.addresses.some(a => a.address === SH.addr)) SH.addr = sh.addresses[0].address;
+    const url = `http://${SH.addr}:${site.sharePort}/`;
+    const canvas = h('canvas', { role: 'img', 'aria-label': 'QR code for ' + url });
+    body.replaceChildren(h('div', { class: 'sharebox' },
+      canvas,
+      h('div', { class: 'shareurl' }, h('a', { class: 'mono', href: url, target: '_blank', rel: 'noopener' }, url)),
+      h('p', { class: 'muted small' }, 'Point the phone\u2019s camera at the code, or type the address. The phone has to be on the same Wi-Fi as this computer.'),
+      sh.addresses.length > 1 ? h('label', { class: 'small' }, 'Network address ', h('select', { 'aria-label': 'Network address',
+        onchange: e => { SH.addr = e.target.value; paintShare(); } },
+        sh.addresses.map(a => h('option', { value: a.address, selected: a.address === SH.addr }, `${a.address}  (${a.adapter})`)))) : null,
+      h('div', { class: 'shareopts' },
+        h('label', {}, h('input', { type: 'checkbox', checked: !!sh.passwordOn, disabled: busy(),
+          onchange: async e => { await act(() => api('PUT', '/api/share/password', { on: e.target.checked })); paintShare(); } }), ' Ask for a password'),
+        sh.passwordOn ? h('p', { class: 'small' }, 'User name ', h('span', { class: 'mono' }, sh.user), ', password ', h('span', { class: 'mono' }, sh.password),
+          '. The same for every shared site.') : null,
+        h('p', { class: 'muted small' }, 'Links to ' + site.domain + ' in pages, stylesheets, scripts and redirects (from {{ base_url }}, for example) are switched to this address automatically. Anything else that carries the .test address, such as links in emails, is not.')),
+      h('div', { class: 'row-end' },
+        h('button', { class: 'btn', type: 'button', onclick: e => { try { navigator.clipboard.writeText(url); e.currentTarget.textContent = 'Copied'; } catch (_) { /* not available: the link is on screen */ } } }, 'Copy link'),
+        h('button', { class: 'btn', type: 'button', disabled: busy(), onclick: async () => { await act(() => api('PUT', `/api/sites/${encodeURIComponent(site.name)}/share`, { on: false })); paintShare(); } }, 'Stop sharing'))));
+    try { drawQr(canvas, url); } catch (e) { canvas.replaceWith(h('p', { class: 'muted' }, 'The QR code couldn\u2019t be drawn. Type the address instead.')); }
+  }
+  $('#shareClose').onclick = () => $('#dlgShare').close();
+
   const CM = { site: null, running: false };
+  // ---- background workers: a queue worker, a scheduler. Run with the site's PHP while the web server runs.
+  const WK = { site: null, rows: [] };
+  function openWorkers(site) {
+    WK.site = site;
+    WK.rows = (site.workers || []).map(w => ({ ...w }));
+    if (!WK.rows.length && site.rhapsody) WK.rows.push({ name: 'queue', command: 'php rhapsody queue:work', everySeconds: 10, enabled: false });
+    $('#workersWhere').textContent = `Each worker runs in ${site.root} with PHP ${site.php} while the web server is running. ` +
+      'A command that finishes (a queue drain, a scheduler tick) can repeat every few seconds. Use 0 to keep a long-running command alive.';
+    paintWorkers();
+    $('#dlgWorkers').showModal();
+  }
+  function paintWorkers() {
+    const rows = WK.rows.map((w, i) => h('div', { class: 'wkrow' },
+      h('input', { value: w.name, placeholder: 'name', maxlength: 30, 'aria-label': 'Worker name', autocomplete: 'off', spellcheck: 'false', oninput: e => { w.name = e.target.value; } }),
+      h('input', { value: w.command, placeholder: 'php rhapsody queue:work', maxlength: 500, 'aria-label': 'Command', autocomplete: 'off', spellcheck: 'false', oninput: e => { w.command = e.target.value; } }),
+      h('label', { class: 'small muted' }, 'every ', h('input', { type: 'number', min: 0, max: 86400, value: w.everySeconds, style: 'width:5.5rem', 'aria-label': 'Repeat every N seconds, 0 to keep running',
+        oninput: e => { w.everySeconds = parseInt(e.target.value || '0', 10) || 0; } }), ' s'),
+      h('label', { class: 'small' }, h('input', { type: 'checkbox', checked: !!w.enabled, onchange: e => { w.enabled = e.target.checked; } }), ' on'),
+      h('button', { class: 'btn sm', type: 'button', onclick: () => { WK.rows.splice(i, 1); paintWorkers(); } }, 'Remove')));
+    $('#workersBody').replaceChildren(...(rows.length ? rows : [h('p', { class: 'muted' }, 'No workers yet.')]));
+  }
+  $('#workersAdd').onclick = () => { WK.rows.push({ name: '', command: 'php ', everySeconds: 0, enabled: false }); paintWorkers(); };
+  $('#workersClose').onclick = () => $('#dlgWorkers').close();
+  $('#workersSave').onclick = () => {
+    const site = WK.site; $('#dlgWorkers').close();
+    act(() => api('PUT', `/api/sites/${encodeURIComponent(site.name)}/workers`, { workers: WK.rows.map(w => ({ name: w.name, command: w.command, everySeconds: w.everySeconds || 0, enabled: !!w.enabled })) }));
+  };
+
   function openCommands(site) {
     const groups = (S && S.rhapsodyTools && S.rhapsodyTools.groups) || [];
     CM.site = site; CM.running = false;
@@ -1017,6 +1287,51 @@ button.log-row:hover { background: var(--hover); }
     finally { if (btn.isConnected) { btn.disabled = false; btn.textContent = 'Test'; } }
   }
 
+  // ---- a site's MariaDB version: the default, or its own server with its own databases
+  function dbCell(site) {
+    const def = S.settings.defaultDb;
+    const opts = [{ v: '', t: def ? `Default (${def})` : 'Default' }];
+    (S.settings.dbSeries || []).forEach(sr => { if (sr !== def || site.db === sr) opts.push({ v: sr, t: 'MariaDB ' + sr }); });
+    if (site.db && !opts.some(o => o.v === site.db)) opts.push({ v: site.db, t: 'MariaDB ' + site.db });
+    return h('div', {},
+      h('select', { 'aria-label': `Database version for ${site.domain}`, disabled: busy(),
+        title: site.dbPort ? `Apps connect to 127.0.0.1:${site.dbPort}` : 'MariaDB',
+        onchange: e => switchDb(site, e.target.value, e.target) },
+        opts.map(o => h('option', { value: o.v, selected: o.v === (site.db || '') }, o.t))),
+      site.dbSeries && site.dbSeries !== def ? h('div', { class: 'small muted' }, `port ${site.dbPort}`) : null);
+  }
+  // ---- a site's web server: follow the default, or pin it to nginx or Apache
+  function webCell(site) {
+    const def = S.settings.webServer.toLowerCase();
+    const label = n => n === 'apache' ? 'Apache' : 'nginx';
+    return h('div', {},
+      h('select', { 'aria-label': `Web server for ${site.domain}`, disabled: busy(),
+        title: 'A site pinned to the other server is served by it behind the default one; the address and HTTPS stay the same',
+        onchange: e => act(() => api('PUT', `/api/sites/${encodeURIComponent(site.name)}/web`, { server: e.target.value })) },
+        h('option', { value: '', selected: !site.server }, `Default (${label(def)})`),
+        ['nginx', 'apache'].map(n => h('option', { value: n, selected: n === site.server }, label(n)))),
+      site.webServer && site.webServer !== def ? h('div', { class: 'small muted' }, 'behind ' + label(def)) : null);
+  }
+  async function switchDb(site, series, sel) {
+    if (series === (site.db || '')) return;
+    const from = site.dbSeries || 'the default', to = series || S.settings.defaultDb || 'the default';
+    if (!await confirmBox(`Move ${site.domain} to MariaDB ${to}?`,
+      `Each MariaDB version keeps its own databases, so ${to} starts without the databases that ${from} has. Nothing on ${from} is touched. ` +
+      `If the versions differ, ${to} runs as its own server on its own port; a .env with a DB_PORT line is updated for you. The next question lets you copy the databases across.`,
+      'Continue', false)) { sel.value = site.db || ''; return; }
+    const copy = await confirmBox('Copy its databases too?',
+      `Copies every database from MariaDB ${from} to ${to} (a SQL dump and import). If ${to} already has a database with the same name, it stops and changes nothing. ` +
+      `Choose Cancel to start with an empty server.`, 'Copy databases', false);
+    act(() => api('PUT', `/api/sites/${encodeURIComponent(site.name)}/db`, { series, copyData: copy }));
+  }
+
+  async function saveManifest(site) {
+    try {
+      const r = await api('POST', `/api/sites/${encodeURIComponent(site.name)}/manifest`, {});
+      paintActivity('done', 'Saved project config', `Wrote ${r.path}\n\nCommit it to Git. Anyone who adds this folder to Rhapsody Server gets the same PHP version, extensions and public folder.`, '');
+    } catch (e) { err = e.message; render(); }
+  }
+
   async function removeSite(site) {
     if (await confirmBox('Remove ' + site.domain + '?', 'Rhapsody Server stops serving it. Your project files and database are not touched.', 'Remove site'))
       act(() => api('DELETE', `/api/sites/${site.name}`));
@@ -1027,7 +1342,22 @@ button.log-row:hover { background: var(--hover); }
     `${v.series}  (${v.version})` + (v.installed ? '  ·  installed' : v.bundled ? '  ·  bundled' : '') + (v.active ? `  ·  ${c.id === 'php' ? 'default' : 'active'}` : '');
 
   function versionPicker(c) {
-    if (!c.versions.length) return h('p', { class: 'muted small' }, 'Nothing available yet.');
+    if (!c.versions.length) {
+      if (S && S.linux) {
+        // Linux: these come from the distro, so an empty list means the package isn't installed (for PHP: no php-fpm).
+        if (SYS === null) loadSys();
+        const miss = SYS && SYS.available ? SYS.missing || [] : [];
+        const hint = { php: 'No PHP with FPM is installed on this computer.', nginx: 'nginx isn’t installed on this computer (sudo apt install nginx).',
+          apache: 'Apache isn’t installed on this computer (sudo apt install apache2, or dnf install httpd on Fedora).' }[c.id] || 'Not installed on this computer.';
+        return h('div', {},
+          h('p', { class: 'muted small' }, hint),
+          miss.length && SYS.canInstall ? h('div', { class: 'row' },
+            h('button', { class: 'btn primary', disabled: busy(), onclick: () => act(() => api('POST', '/api/system/setup')) }, 'Set up this computer'),
+            h('span', { class: 'muted small' }, 'Installs ' + miss.join(', ') + ' in one step.')) : null,
+          miss.length && SYS.manualCommand ? h('p', { class: 'mono small muted' }, SYS.manualCommand) : null);
+      }
+      return h('p', { class: 'muted small' }, 'Nothing available yet.');
+    }
     if (!c.versions.some(v => v.series === vsel[c.id])) vsel[c.id] = (c.versions.find(v => v.active) || c.versions[0]).series;
     const cur = c.versions.find(v => v.series === vsel[c.id]);
     const act1 = (path) => () => act(() => api('POST', path, { id: c.id, series: cur.series }));
@@ -1062,6 +1392,9 @@ button.log-row:hover { background: var(--hover); }
 
   function apacheHelp() {
     const ext = (href, text) => h('a', { href, target: '_blank', rel: 'noopener' }, text + ' ↗');
+    if (S && S.linux) return h('div', { class: 'help' },
+      h('p', { class: 'why' }, 'On Linux, Apache comes from your distribution, so there is nothing to download here. If it isn’t listed above, press “Set up this computer” on the Services tab (or run sudo apt install apache2). You get the version your distribution ships; Ubuntu and Debian add security fixes to it without changing the version number.'),
+      h('div', { class: 'links' }, ext('https://httpd.apache.org/docs/current/', 'Apache documentation')));
     return h('div', { class: 'help' },
       h('div', { class: 'links' },
         ext('https://www.apachelounge.com/download/', 'Get the latest Apache from Apache Lounge'),
@@ -1255,7 +1588,7 @@ button.log-row:hover { background: var(--hover); }
             placeholder: has ? 'A key is saved. Leave blank to keep it.' : (prov && prov.needsKey ? 'Paste your key' : 'Not needed for most local servers'),
             oninput: e => { d.key = e.target.value; onChange(); } }),
           has ? h('button', { class: 'btn sm quiet danger', type: 'button', onclick: () => { d.clear = true; d.key = ''; onChange(slot + '-key'); } }, 'Remove saved key') : null),
-        h('span', { class: 'hint' }, 'Stored encrypted for your Windows account, in a separate file from your settings. It never goes to this page or to any provider but this one.')));
+        h('span', { class: 'hint' }, 'Stored encrypted for your user account, in a separate file from your settings. It never goes to this page or to any provider but this one.')));
   }
 
   const payloadOf = d => ({ provider: d.provider, baseUrl: d.baseUrl, model: d.model, apiKey: d.key || null, clearKey: !!d.clear });
@@ -1300,7 +1633,7 @@ button.log-row:hover { background: var(--hover); }
     return h('div', {}, head,
       h('p', { class: 'lede muted' }, 'Adds an Explain this button to failed operations and to the log viewer. It is off until you turn it on, and nothing is ever sent without you pressing that button.'),
       h('div', { class: 'help' },
-        h('p', {}, h('strong', {}, 'What gets sent. '), 'The error or log text, plus a short summary of your setup (versions, ports, site names, enabled extensions). Passwords, keys, tokens, e-mail addresses and your Windows user name are removed first, and every answer lets you see exactly what was sent.'),
+        h('p', {}, h('strong', {}, 'What gets sent. '), 'The error or log text, plus a short summary of your setup (versions, ports, site names, enabled extensions). Passwords, keys, tokens, e-mail addresses and your user name are removed first, and every answer lets you see exactly what was sent.'),
         h('p', { class: 'why' }, 'Some free plans may use what you send to improve their models, and the people behind them can see it. For full privacy pick Ollama, which runs on this computer and sends nothing out. AI can be wrong: check an answer before you change anything important.')),
       form);
   }
@@ -1524,6 +1857,7 @@ button.log-row:hover { background: var(--hover); }
     { id: 'start', icon: 'play', title: 'Getting started', blurb: 'The first five minutes: start the stack, make a site, open it.' },
     { id: 'rhapsody', icon: 'code', title: 'Rhapsody framework', blurb: 'New Rhapsody sites, setup options, the Commands button and template hints.' },
     { id: 'sites', icon: 'globe', title: 'Sites and domains', blurb: 'Adding existing projects, the Rhapsody and other site lists, the public folder, PHP versions, HTTPS and the hosts file.' },
+    { id: 'env', icon: 'layers', title: 'Same setup everywhere', blurb: 'Pin PHP, MariaDB and the web server per site, save it to rhapsody-server.json, and use the same PHP in your terminal.' },
     { id: 'stack', icon: 'layers', title: 'Services, versions and PHP settings', blurb: 'Web server, MariaDB, Redis, Mailpit, extensions and php.ini.' },
     { id: 'debug', icon: 'activity', title: 'Logs and profiling', blurb: 'Logs, the profiler, Xdebug, Lighthouse, browser timings and template hints.' },
     { id: 'ai', icon: 'sparkles', title: 'AI help', blurb: 'Explain this, Inspect this request and Ask AI. Optional and off until you set it up.' },
@@ -1616,15 +1950,41 @@ button.log-row:hover { background: var(--hover); }
           h('p', {}, 'The Sites page keeps Rhapsody projects in their own list, with a Framework column and a Commands button. Everything else is under Other sites.')),
         sec('The public folder',
           h('p', {}, 'Left blank, the project folder itself is served. That is right for Rhapsody and anything else with index.php in the root. For a project that serves from a sub-folder, such as Laravel’s public, type its name. What you type is what is served, and a folder that does not exist is refused.')),
-        sec('PHP version per site',
-          h('p', {}, 'Each site has its own PHP version, chosen in the PHP column. Install more versions on Versions. PHP workers start and stop with the web server.')),
+        sec('PHP, database and web server per site',
+          h('p', {}, 'Each site has its own PHP version, MariaDB version and web server, chosen in the PHP, Database and Web server columns. Install more versions on Versions (until you install other MariaDB versions, the Database column only offers Default). PHP workers start and stop with the web server.'),
+          h('p', {}, 'The full story, including saving the setup into the project, is under ', helpLink('env', 'Same setup everywhere'), '.')),
         sec('Addresses, HTTPS and the hosts file',
-          h('p', {}, `Every site is reachable at https://<name>.${st.tld} with a trusted certificate made for it. For that address to open, your Windows hosts file needs a line for each site. If Rhapsody Server cannot edit it yet, a banner offers Grant access; it asks Windows once.`))];
+          h('p', {}, `Every site is reachable at https://<name>.${st.tld} with a trusted certificate made for it. For that address to open, your computer's hosts file needs a line for each site. If Rhapsody Server cannot edit it yet, a banner offers Grant access; it asks for your permission once.`))];
+      case 'env': return [
+        sec('The idea',
+          h('p', {}, 'The usual cause of “works on my machine” is that two machines run different versions of PHP, the database or the web server. Rhapsody Server lets each site pin those, and keeps the choice in the project so it travels with the code.')),
+        sec('PHP version per site',
+          h('p', {}, 'Pick it in the PHP column. Install more versions on Versions first if you need them.')),
+        sec('MariaDB version per site',
+          ul('Install the MariaDB versions you need on Versions. Until you do, the Database column only offers Default.',
+            'A site on a different version than the default gets its own MariaDB server, on its own port (shown under the dropdown), started and stopped with MariaDB.',
+            'Each version keeps its own databases, so a newly chosen version starts empty. Switching asks whether to copy the site’s databases across (a SQL dump and import). If the new server already has a database with the same name, it stops and changes nothing.',
+            'If the project’s .env has a plain DB_PORT= line, it is updated to the new port. phpMyAdmin lists every running MariaDB server.',
+            'A version that a site uses can’t be uninstalled until the site moves off it.')),
+        sec('Web server per site',
+          ul('Pick nginx or Apache in the Web server column, or leave Default to follow the server chosen on Services.',
+            'The default server keeps ports 80 and 443 and handles HTTPS. A site pinned to the other one is served by it behind the default, on an internal port (8081 by default). The address and certificate don’t change, and PHP still sees the request as HTTPS.',
+            'The second server only runs while a site needs it. Apache installs itself the first time you pin a site to it.',
+            'Both servers always see the same PHP workers. Profiler timings still include pinned sites.')),
+        sec('Background workers and services',
+          ul('The Workers button on a site runs background commands with that site’s PHP while the web server runs: a queue worker, a scheduler. A command that finishes can repeat every few seconds; 0 keeps a long-running one alive.',
+            'Only commands that start with php are accepted, and no shell is involved. Each worker has its own switch and log on Services.',
+            'A project can list workers and services in rhapsody-server.json. Workers from a file are added switched off, because they run commands on your computer; turn them on once you have looked at them. Services (redis, mailpit) listed there are started when the project is added.')),
+        sec('Saving the setup: rhapsody-server.json',
+          h('p', {}, 'Save config on a site writes rhapsody-server.json into the project folder: PHP version, public folder, HTTPS, PHP extensions, MariaDB version, web server and, for Apache, its modules. Commit it to Git. Anyone who adds that folder (Add existing folder) gets the same setup, and anything this machine can’t match is reported as a note instead of failing.'),
+          h('p', { class: 'muted small' }, 'New Rhapsody sites get one automatically. Changes you make by hand in the Sites table are never overwritten by the file; they’re only written back when you press Save config.')),
+        sec('The same PHP in your terminal',
+          h('p', {}, 'Turn on Terminal on the Sites page and php and composer in any terminal use the PHP of the project folder you are in: its .php-version file if it has one, otherwise the site’s version, otherwise the default. It adds one folder to your PATH, so open a new terminal afterwards. Turn it off the same way.'))];
       case 'stack': return [
         sec('Services',
           h('p', {}, 'Services lists the web server, MariaDB, Redis and Mailpit, each with a switch and a Logs link. Start all and Stop all do the lot. PHP workers are automatic: they start and stop with the web server.'),
-          ul([h('strong', {}, 'Web server.'), ' Choose nginx or Apache. Only one can use ports 80 and 443; switching restarts your running sites, and Apache installs itself the first time you pick it.'],
-            [h('strong', {}, 'MariaDB.'), ' Local only, with root and no password. Each series has its own data folder, in the data folder under mariadb. phpMyAdmin logs in for you.'],
+          ul([h('strong', {}, 'Web server.'), ' Choose nginx or Apache as the default. Only one can use ports 80 and 443; switching restarts your running sites, and Apache installs itself the first time you pick it. A site can be pinned to the other server on Sites.'],
+            [h('strong', {}, 'MariaDB.'), ' Local only, with root and no password. Each series has its own data folder, in the data folder under mariadb. Sites that use another version run it as an extra server on its own port, listed here. phpMyAdmin logs in for you.'],
             [h('strong', {}, 'Mailpit.'), ' Catches mail on port 1025. PHP’s mail() is already pointed at it. Read it under Mail inbox.'],
             [h('strong', {}, 'Redis.'), ' A cache and queue server for your apps.'])),
         sec('Versions',
@@ -1657,10 +2017,10 @@ button.log-row:hover { background: var(--hover); }
             [h('strong', {}, 'Ask AI.'), ' Type a question such as why a page is slow or why you get a 500. It investigates with read-only tools and lists every lookup it made. It only reads: it cannot change files, run SQL or restart anything.'])),
         sec('Setting it up',
           h('p', {}, 'AI help is off until you set it up on the ', h('a', { href: '#/ai' }, 'AI help'), ' page. Bring your own key for Groq, Google Gemini, OpenRouter or Mistral, run Ollama on this computer so nothing leaves it, or use any OpenAI-compatible service. You can add a backup provider for when the main one is rate-limited.'),
-          h('p', { class: 'muted small' }, 'Keys are stored encrypted for your Windows account. Passwords, tokens and secrets are removed before anything is sent.'))];
+          h('p', { class: 'muted small' }, 'Keys are stored encrypted for your user account. Passwords, tokens and secrets are removed before anything is sent.'))];
       case 'app': return [
         sec('The tray menu',
-          h('p', {}, 'The tray icon is always there while the app runs. Its menu has Open dashboard, Start all and Stop all, one entry per service (the icon shows its state: running, starting, stopped or crashed; click to start or stop), a Sites list that opens a site, Open sites folder, Edit php.ini, Help and Quit. The menu follows the Windows light or dark setting.')),
+          h('p', {}, 'On Windows the tray icon is always there while the app runs (on Linux, open the dashboard from the app launcher). Its menu has Open dashboard, Start all and Stop all, one entry per service (the icon shows its state: running, starting, stopped or crashed; click to start or stop), a Sites list that opens a site, Open sites folder, Edit php.ini, Help and Quit. The menu follows the system light or dark setting.')),
         sec('Appearance',
           h('p', {}, 'The Theme switch at the bottom of the sidebar picks Light, Dark or Auto, which follows your system.')),
         sec('Keeping the dashboard private',
@@ -1682,6 +2042,8 @@ button.log-row:hover { background: var(--hover); }
         sec('Common problems',
           q(`A .${st.tld} address doesn’t open`, 'Check that the web server is running on Services, and that no banner is asking you to grant hosts-file access.'),
           q('A page says a PHP extension is missing', 'Open Modules, pick the PHP version your site uses, switch the extension on, and restart if it asks you to.'),
+          q('The Database column only offers Default', 'Other MariaDB versions have to be installed first: open Versions, pick MariaDB and install the series you need.'),
+          q('A site pinned to the other web server keeps redirecting to http', 'The pinned server tells PHP the request was HTTPS, but a framework that reads only X-Forwarded-Proto needs to trust it. Check its trusted-proxy setting.'),
           q('A site needs a different PHP version', 'Change it in the PHP column on Sites. To get more versions, use Versions.'),
           q('A service won’t start', 'Open Services and press Logs on it to see why. With AI help turned on, Explain this log turns that into plain language.'),
           q('New Rhapsody site refuses my PHP version', `Rhapsody needs PHP ${st.minRhapsodyPhp || '8.4.1'} or newer. Update PHP on Versions, or pick a newer version in the window.`),
@@ -2005,8 +2367,8 @@ button.log-row:hover { background: var(--hover); }
 
   function renderLocked() {
     $('#view').replaceChildren(h('div', { class: 'empty' },
-      h('h1', {}, 'Open Rhapsody Server from the tray'),
-      h('p', {}, 'This page needs the key that the tray app puts in the address. Right-click the Rhapsody Server icon in the system tray and choose Open dashboard.')));
+      h('h1', {}, 'Open Rhapsody Server from its icon'),
+      h('p', {}, 'This page needs the key that Rhapsody Server puts in the address. On Windows, right-click the Rhapsody Server icon in the system tray and choose Open dashboard. On Linux, open Rhapsody Server from your applications menu, or run rhapsody-server in a terminal.')));
   }
 
   function fillPhp() {

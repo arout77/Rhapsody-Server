@@ -13,10 +13,12 @@ public sealed record ModuleInfo(string Name, string Description, bool Enabled, b
 public static class PhpExtensions
 {
     /// <summary>
-    /// Always on. Composer needs openssl and curl, phpMyAdmin (which runs on the default PHP) needs mbstring and mysqli.
-    /// Letting these be switched off would only break the tools Rhapsody Server provides.
+    /// Always on. Composer needs phar, openssl and curl, phpMyAdmin (which runs on the default PHP) needs mbstring, mysqli, ctype and xml,
+    /// and Composer packages need tokenizer and iconv. Letting these be switched off would only break the tools Rhapsody Server provides.
+    /// Windows PHP has phar, ctype, tokenizer, iconv and xml built in, so they are never listed there; Debian and Ubuntu ship them as
+    /// separate files that php.ini has to load (without phar Composer stops with "PHP's phar extension is missing").
     /// </summary>
-    public static readonly string[] Essential = { "openssl", "curl", "mbstring", "mysqli" };
+    public static readonly string[] Essential = { "openssl", "curl", "mbstring", "mysqli", "phar", "ctype", "tokenizer", "iconv", "xml" };
 
     public const string EssentialReason = "Needed by Composer and phpMyAdmin";
 
@@ -24,6 +26,9 @@ public static class PhpExtensions
     {
         "fileinfo", "gd", "intl", "pdo_mysql", "pdo_sqlite", "sqlite3", "zip", "exif", "gettext", "soap", "sockets"
     };
+
+    public static string OpcacheFile => Platform.IsWindows ? "php_opcache.dll" : "opcache.so";
+    public static string XdebugFile => Platform.IsWindows ? "php_xdebug.dll" : "xdebug.so";
 
     /// <summary>OPcache is a separate DLL up to PHP 8.4 and built into PHP itself from 8.5.</summary>
     public static bool OpcacheIsBuiltIn(string branch) => VersionUtil.Compare(branch, "8.5") >= 0;
@@ -54,13 +59,13 @@ public static class PhpExtensions
         var names = new SortedSet<string>(StringComparer.Ordinal);
         var ext = Path.Combine(phpDir, "ext");
         if (Directory.Exists(ext))
-            foreach (var f in Directory.EnumerateFiles(ext, "php_*.dll"))
+            foreach (var f in Directory.EnumerateFiles(ext, Platform.IsWindows ? "php_*.dll" : "*.so"))
             {
                 var n = NameOfDll(f);
                 if (n is "opcache" or "xdebug") continue;
                 names.Add(n);
             }
-        if (OpcacheIsBuiltIn(branch) || File.Exists(Path.Combine(ext, "php_opcache.dll"))) names.Add("opcache");
+        if (OpcacheIsBuiltIn(branch) || File.Exists(Path.Combine(ext, OpcacheFile))) names.Add("opcache");
         return names.ToList();
     }
 

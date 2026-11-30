@@ -1,6 +1,7 @@
 namespace RhapsodyServer.Core;
 
-public enum PackageKind { Zip, SingleFile }
+/// <summary>System: nothing to download, the files are the distro's own and get linked into place (Linux PHP, nginx, Apache, Redis).</summary>
+public enum PackageKind { Zip, SingleFile, TarGz, System }
 
 /// <summary>One installable thing at one specific version.</summary>
 /// <param name="Series">Folder key under bin/{id}/. For versioned tools it's the major.minor line (8.4, 11.8, 2.4).</param>
@@ -8,10 +9,11 @@ public enum PackageKind { Zip, SingleFile }
 /// <param name="InnerRoot">Folder inside the zip to use as the root (Apache Lounge ships "Apache24/" beside readme files).</param>
 public sealed record Package(
     string Id, string Name, string Series, string Version, string Url, PackageKind Kind, string Exe,
-    string? FileName = null, string? InnerRoot = null, string? Sha256 = null)
+    string? FileName = null, string? InnerRoot = null, string? Sha256 = null,
+    IReadOnlyDictionary<string, string>? Links = null)
 {
     /// <summary>Name used in downloads/ and in the bundle. Identical on purpose, so a bundled file satisfies a download.</summary>
-    public string CacheFile => Kind == PackageKind.Zip ? $"{Id}-{Version}.zip" : FileName!;
+    public string CacheFile => Kind switch { PackageKind.Zip => $"{Id}-{Version}.zip", PackageKind.TarGz => $"{Id}-{Version}.tar.gz", _ => FileName! };
 }
 
 public sealed record Shape(string Name, string Exe, string? InnerRoot);
@@ -25,36 +27,67 @@ public static class Catalog
 {
     public static readonly string[] VersionedIds = { "php", "apache", "nginx", "mariadb" };
 
-    public static readonly IReadOnlyDictionary<string, Shape> Shapes = new Dictionary<string, Shape>
-    {
-        ["php"] = new("PHP", "php-cgi.exe", null),
-        ["apache"] = new("Apache", "bin/httpd.exe", "Apache24"),
-        ["nginx"] = new("nginx", "nginx.exe", null),
-        ["mariadb"] = new("MariaDB", "bin/mariadbd.exe", null),
-    };
+    /// <summary>
+    /// Windows: zips with the .exe files inside. Linux: PHP, nginx and Apache are the distro's own, linked into bin/{id}/{series}
+    /// under fixed names (php-fpm, nginx, httpd), and MariaDB is the vendor's tarball.
+    /// </summary>
+    public static IReadOnlyDictionary<string, Shape> ShapesFor(bool windows) => windows
+        ? new Dictionary<string, Shape>
+        {
+            ["php"] = new("PHP", "php-cgi.exe", null),
+            ["apache"] = new("Apache", "bin/httpd.exe", "Apache24"),
+            ["nginx"] = new("nginx", "nginx.exe", null),
+            ["mariadb"] = new("MariaDB", "bin/mariadbd.exe", null),
+        }
+        : new Dictionary<string, Shape>
+        {
+            ["php"] = new("PHP", "php-fpm", null),
+            ["apache"] = new("Apache", "httpd", null),
+            ["nginx"] = new("nginx", "nginx", null),
+            ["mariadb"] = new("MariaDB", "bin/mariadbd", null),
+        };
 
-    public static Package Versioned(string id, string series, string version, string url, string? sha = null)
+    public static IReadOnlyDictionary<string, Shape> Shapes => ShapesFor(Platform.IsWindows);
+
+    public static Package Versioned(string id, string series, string version, string url, string? sha = null, PackageKind kind = PackageKind.Zip)
     {
         var s = Shapes[id];
-        return new Package(id, s.Name, series, version, url, PackageKind.Zip, s.Exe, null, s.InnerRoot, sha);
+        return new Package(id, s.Name, series, version, url, kind, s.Exe, null, s.InnerRoot, sha);
     }
 
     // Last Windows port of Redis by tporadowski (5.0.x). Newer Redis/Valkey need WSL or Memurai.
-    public static readonly Package Redis = new("redis", "Redis", "5.0.14.1", "5.0.14.1",
+    static readonly Package RedisWindows = new("redis", "Redis", "5.0.14.1", "5.0.14.1",
         "https://github.com/tporadowski/redis/releases/download/v5.0.14.1/Redis-x64-5.0.14.1.zip",
         PackageKind.Zip, "redis-server.exe");
 
-    public static readonly Package Mailpit = new("mailpit", "Mailpit", "latest", "latest",
+    /// <summary>Linux: the distro's own Redis (or Valkey), linked in by the installer. Series "system".</summary>
+    static readonly Package RedisLinux = new("redis", "Redis", "system", "system", "", PackageKind.System, "redis-server");
+
+    public static Package Redis => Platform.IsWindows ? RedisWindows : RedisLinux;
+
+    static readonly Package MailpitWindows = new("mailpit", "Mailpit", "latest", "latest",
         "https://github.com/axllent/mailpit/releases/latest/download/mailpit-windows-amd64.zip",
         PackageKind.Zip, "mailpit.exe");
+
+    static readonly Package MailpitLinux = new("mailpit", "Mailpit", "latest", "latest",
+        "https://github.com/axllent/mailpit/releases/latest/download/mailpit-linux-amd64.tar.gz",
+        PackageKind.TarGz, "mailpit");
+
+    public static Package Mailpit => Platform.IsWindows ? MailpitWindows : MailpitLinux;
 
     public static readonly Package PhpMyAdmin = new("phpmyadmin", "phpMyAdmin", "5.2.3", "5.2.3",
         "https://files.phpmyadmin.net/phpMyAdmin/5.2.3/phpMyAdmin-5.2.3-all-languages.zip",
         PackageKind.Zip, "index.php");
 
-    public static readonly Package Mkcert = new("mkcert", "mkcert", "1.4.4", "1.4.4",
+    static readonly Package MkcertWindows = new("mkcert", "mkcert", "1.4.4", "1.4.4",
         "https://github.com/FiloSottile/mkcert/releases/download/v1.4.4/mkcert-v1.4.4-windows-amd64.exe",
         PackageKind.SingleFile, "mkcert.exe", FileName: "mkcert.exe");
+
+    static readonly Package MkcertLinux = new("mkcert", "mkcert", "1.4.4", "1.4.4",
+        "https://github.com/FiloSottile/mkcert/releases/download/v1.4.4/mkcert-v1.4.4-linux-amd64",
+        PackageKind.SingleFile, "mkcert", FileName: "mkcert");
+
+    public static Package Mkcert => Platform.IsWindows ? MkcertWindows : MkcertLinux;
 
     public static readonly Package Composer = new("composer", "Composer", "stable", "stable",
         "https://getcomposer.org/download/latest-stable/composer.phar",
@@ -66,7 +99,9 @@ public static class Catalog
         PackageKind.SingleFile, "vc_redist.x64.exe", FileName: "vc_redist.x64.exe");
 
     /// <summary>Small fixed tools that go into every bundle.</summary>
-    public static IEnumerable<Package> Fixed => new[] { Redis, Mailpit, PhpMyAdmin, Mkcert, Composer, VcRedist };
+    public static IEnumerable<Package> Fixed => Platform.IsWindows
+        ? new[] { Redis, Mailpit, PhpMyAdmin, Mkcert, Composer, VcRedist }
+        : new[] { Mailpit, PhpMyAdmin, Mkcert, Composer };
 }
 
 public static class VersionUtil

@@ -216,7 +216,8 @@ sealed class FakeBackend : IDashboardBackend
                 { var n = _sites.Count(s => s.Php == b); svcs.Add(new($"php-{b}", $"PHP {b}", web, null, false, $"2 workers, starts with the web server" + (n > 0 ? $", {n} site{(n == 1 ? "" : "s")}" : ""))); }
             return new DashboardState(svcs.ToArray(), _sites.ToArray(),
                 new SettingsDto("test", _web, _active["php"], new[] { "7.1", "7.4", "8.0", "8.1", "8.3", "8.4", "8.5" },
-                    80, 443, 3306, 6379, 1025, 8025, @"C:\Users\andrew\Sites", @"C:\Users\andrew\AppData\Local\RhapsodyServer", @"C:\Users\andrew\AppData\Local\RhapsodyServer\logs"),
+                    80, 443, 3306, 6379, 1025, 8025, @"C:\Users\andrew\Sites", @"C:\Users\andrew\AppData\Local\RhapsodyServer", @"C:\Users\andrew\AppData\Local\RhapsodyServer\logs",
+                    DbSeries: new[] { "11.8", "10.6" }, DefaultDb: "11.8"),
                 HostsWritable, true, CanPickFolder, true);
         }
     }
@@ -312,6 +313,35 @@ sealed class FakeBackend : IDashboardBackend
         if (string.IsNullOrWhiteSpace(r.Root)) throw new ArgumentException("Choose a project folder.");
         await Step(p, "Writing config...");
         lock (_g) _sites.Add(new(r.Name!, $"{r.Name}.test", $"https://{r.Name}.test", r.Root, r.PublicDir ?? "", r.Php, true));
+        Fire();
+    }
+
+    public async Task SetSiteDbAsync(string name, string series, bool copyData, IProgress<string> p, CancellationToken ct)
+    {
+        await Step(p, series == "" ? "Using the default MariaDB..." : $"Starting MariaDB {series}...");
+        lock (_g)
+        {
+            var i = _sites.FindIndex(s => s.Name == name);
+            _sites[i] = _sites[i] with { Db = series, DbSeries = series == "" ? "11.8" : series, DbPort = series == "" ? 3306 : 3307 };
+        }
+        Fire();
+    }
+
+    public async Task SetSiteWebAsync(string name, string server, IProgress<string> p, CancellationToken ct)
+    {
+        await Step(p, "Restarting the web servers...");
+        lock (_g)
+        {
+            var i = _sites.FindIndex(s => s.Name == name);
+            _sites[i] = _sites[i] with { Server = server, WebServer = server == "" ? Web.ToLowerInvariant() : server };
+        }
+        Fire();
+    }
+
+    public async Task SetSiteWorkersAsync(string name, WorkerDto[] workers, IProgress<string> p, CancellationToken ct)
+    {
+        await Step(p, "Saving workers...");
+        lock (_g) { var i = _sites.FindIndex(s => s.Name == name); _sites[i] = _sites[i] with { Workers = workers }; }
         Fire();
     }
 

@@ -198,7 +198,7 @@ public static class RhapsodyScaffold
 
         // The exact build that will run composer: ask the binary itself, not the folder name ("8.4" could be 8.4.0).
         var vr = await ProcessRunner.RunAsync(stack.PhpExe(req.Php), new[] { "-r", "echo PHP_VERSION;" }, env: stack.PhpEnv(req.Php), ct: ct);
-        var have = vr.Output.Trim();
+        var have = vr.Output.Trim().Split('\n').Last().Trim();   // warnings PHP prints on startup come first; the version is the last line
         if (!vr.Ok || !Regex.IsMatch(have, @"^\d+\.\d+\.\d+")) throw new InvalidOperationException($"Couldn't run PHP {req.Php} to check its version:\n" + vr.Output.Trim());
         if (!MeetsMinPhp(have))
             throw new InvalidOperationException($"Rhapsody needs PHP {MinPhp} or newer, but the PHP {req.Php} installed here is {have}. Update PHP {req.Php} in the Versions page (or pick a newer PHP) and try again.");
@@ -283,6 +283,9 @@ public static class RhapsodyScaffold
 
         p?.Report("Registering site...");
         // Rhapsody's front controller (index.php) is in the project root, not in public/, so the docroot is the root.
-        return await stack.AddSiteAsync(new Site { Name = req.Name, Root = dir, PublicDir = "", Php = req.Php, Https = true }, p, ct);
+        var site = await stack.AddSiteAsync(new Site { Name = req.Name, Root = dir, PublicDir = "", Php = req.Php, Https = true }, p, ct);
+        try { stack.WriteManifest(site.Name); p?.Report($"Saved {ProjectManifest.FileName} in the project, so the environment travels with the code."); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException) { /* nice to have, never fatal */ }
+        return site;
     }
 }

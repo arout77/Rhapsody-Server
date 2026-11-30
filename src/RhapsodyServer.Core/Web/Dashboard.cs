@@ -1,13 +1,31 @@
 namespace RhapsodyServer.Core.Web;
 
 public sealed record ServiceDto(string Id, string Name, string State, int? Port, bool Toggleable, string Detail);
-public sealed record SiteDto(string Name, string Domain, string Url, string Root, string PublicDir, string Php, bool Https, bool Rhapsody = false, string? CoreVersion = null);
+public sealed record SiteDto(string Name, string Domain, string Url, string Root, string PublicDir, string Php, bool Https, bool Rhapsody = false, string? CoreVersion = null,
+    string Db = "", string? DbSeries = null, int DbPort = 0, string Server = "", string WebServer = "", WorkerDto[]? Workers = null,
+    bool Shared = false, int SharePort = 0);
+public sealed record WorkerDto(string Name, string Command, int EverySeconds, bool Enabled);
 public sealed record SettingsDto(string Tld, string WebServer, string DefaultPhp, string[] PhpBranches,
     int HttpPort, int HttpsPort, int MariaDbPort, int RedisPort, int SmtpPort, int MailUiPort, string SitesRoot,
     string DataRoot = "", string LogsDir = "",
-    Dictionary<string, string>? PhpVersions = null, string MinRhapsodyPhp = "");
+    Dictionary<string, string>? PhpVersions = null, string MinRhapsodyPhp = "",
+    string[]? DbSeries = null, string? DefaultDb = null);
 public sealed record DashboardState(ServiceDto[] Services, SiteDto[] Sites, SettingsDto Settings, bool HostsWritable, bool Windows, bool CanPickFolder = false,
-    bool CanOpenFolder = false, RhapsodyToolsDto? RhapsodyTools = null);
+    bool CanOpenFolder = false, RhapsodyToolsDto? RhapsodyTools = null, CliShimsDto? Cli = null, bool Linux = false, ShareDto? Share = null);
+
+/// <summary>Opening sites from a phone: the addresses this computer has on the network, and the password if one is asked for.</summary>
+public sealed record ShareDto(LanAddress[] Addresses, bool PasswordOn, string User, string Password);
+public sealed record SiteShareRequest(bool On);
+public sealed record SharePasswordRequest(bool On);
+
+/// <summary>Linux only. What the distro still has to provide (Missing), the packages for it, and system services running on our ports (Conflicts).</summary>
+public sealed record SystemSetupDto(bool Available, string[] Missing, string[] Packages, string[] Conflicts, bool CanInstall, string ManualCommand);
+
+/// <summary>The terminal commands (php, composer) that follow the project folder. <c>Available</c> is false off Windows.</summary>
+public sealed record CliShimsDto(bool Available, bool OnPath, string Dir);
+public sealed record CliShimsRequest(bool On);
+/// <summary>Where rhapsody-server.json was written.</summary>
+public sealed record ManifestSavedDto(string Path);
 
 /// <summary>What the page offers for Rhapsody sites: setup options for a new site, and the command buttons for an existing one.</summary>
 public sealed record RhapsodyToolsDto(ScaffoldStepDto[] ScaffoldSteps, CommandGroupDto[] Groups);
@@ -27,6 +45,11 @@ public sealed record SiteRequest(string Name, string Root, string? PublicDir, st
 /// <param name="Steps">Setup options to run after creating it (ids from <see cref="RhapsodyToolsDto"/>). Null = the defaults; empty = none.</param>
 public sealed record ScaffoldRequestDto(string Name, string Php, string? DbName = null, string? DbUser = null, string? DbPass = null, string[]? Steps = null);
 public sealed record PhpRequest(string Php);
+/// <param name="Series">A MariaDB series such as "10.6", or blank to follow the default.</param>
+/// <param name="CopyData">Copy the databases from the server the site was on. Never overwrites.</param>
+public sealed record SiteDbRequest(string Series, bool? CopyData);
+public sealed record SiteWebRequest(string Server);
+public sealed record SiteWorkersRequest(WorkerDto[]? Workers);
 public sealed record WebServerRequest(string Kind);
 
 public sealed record ModuleDto(string Name, string Description, bool Enabled, bool Locked, string? Note);
@@ -144,6 +167,15 @@ public interface IDashboardBackend
     Task StopServiceAsync(string id, IProgress<string> p, CancellationToken ct);
 
     Task AddSiteAsync(SiteRequest req, IProgress<string> p, CancellationToken ct);
+    /// <summary>Writes rhapsody-server.json (PHP, public folder, extensions, database and web server) into the site's folder.</summary>
+    ManifestSavedDto SaveSiteManifest(string name) => throw new NotSupportedException("Saving the project config isn't available here.");
+    /// <summary>Moves a site to another MariaDB version (starting it if needed), optionally copying its databases across.</summary>
+    Task SetSiteDbAsync(string name, string series, bool copyData, IProgress<string> p, CancellationToken ct) => throw new NotSupportedException("Database versions aren't available here.");
+    Task SetSiteWebAsync(string name, string server, IProgress<string> p, CancellationToken ct) => throw new NotSupportedException("Per-site web servers aren't available here.");
+    Task SetSiteWorkersAsync(string name, WorkerDto[] workers, IProgress<string> p, CancellationToken ct) => throw new NotSupportedException("Workers aren't available here.");
+    void SetCliShims(bool on) => throw new NotSupportedException("The terminal commands aren't available here.");
+    Task SetSiteSharedAsync(string name, bool on, IProgress<string> p, CancellationToken ct) => throw new NotSupportedException("Opening sites from a phone isn't available here.");
+    Task SetSharePasswordAsync(bool on, IProgress<string> p, CancellationToken ct) => throw new NotSupportedException("Opening sites from a phone isn't available here.");
     Task SetSitePhpAsync(string name, string php, IProgress<string> p, CancellationToken ct);
     Task RemoveSiteAsync(string name, IProgress<string> p, CancellationToken ct);
     Task ScaffoldAsync(ScaffoldRequestDto req, IProgress<string> p, CancellationToken ct);
@@ -158,6 +190,13 @@ public interface IDashboardBackend
     Task ImportApacheAsync(string fileName, Stream data, IProgress<string> p, CancellationToken ct);
 
     Task GrantHostsAccessAsync(IProgress<string> p, CancellationToken ct);
+
+    // ---- Linux: missing system packages and system services in the way. Defaults keep hosts without them (Windows, tests) working.
+    Task<SystemSetupDto> GetSystemSetupAsync(CancellationToken ct) => Task.FromResult(new SystemSetupDto(false, Array.Empty<string>(), Array.Empty<string>(), Array.Empty<string>(), false, ""));
+    /// <summary>Installs the missing PHP-FPM / web server / Redis packages in one password prompt, with their services kept off.</summary>
+    Task SetUpSystemAsync(IProgress<string> p, CancellationToken ct) => throw new NotSupportedException("System setup isn't available here.");
+    /// <summary>Stops and disables the system apache2, nginx, mariadb and redis services that hold the ports this app needs.</summary>
+    Task ResolveConflictsAsync(IProgress<string> p, CancellationToken ct) => throw new NotSupportedException("System services can't be managed from here.");
 
     /// <summary>Shows a known folder in Windows Explorer. Throws ArgumentException for an unknown target or a folder that is gone.</summary>
     void OpenFolder(OpenFolderRequest req);

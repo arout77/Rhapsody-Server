@@ -17,7 +17,7 @@ public sealed class StackBackend : IDashboardBackend, IDevContext
     {
         _s = stack;
         _picker = folderPicker;
-        _opener = opener ?? new ShellFolderOpener();
+        _opener = opener ?? FolderOpeners.Create();
         _s.Settings.Ai ??= new AiSettings();   // a settings.json from before the AI helper existed
         ai ??= new AiService(_s.Settings.Ai, _s.Save, new AiKeyStore(Path.Combine(_s.Paths.Root, "ai-keys.json")),
             Path.Combine(_s.Paths.Root, "ai-providers.json"));
@@ -54,6 +54,22 @@ public sealed class StackBackend : IDashboardBackend, IDevContext
         services.Add(new ServiceDto("mailpit", "Mailpit", Of("mailpit"), st.MailUiPort, true,
             $"SMTP 127.0.0.1:{st.SmtpPort}, inbox at https://{_s.Domain("mail")}"));
 
+        foreach (var extra in _s.ExtraDbSeriesInUse)
+        {
+            var port = _s.DbPublicPort(extra);
+            var users = string.Join(", ", st.Sites.Where(x => x.Db == extra).Select(x => _s.Domain(x.Name)));
+            services.Add(new ServiceDto(Stack.ExtraDbId(extra), $"MariaDB {extra}", Of(Stack.ExtraDbId(extra)), port, true,
+                $"127.0.0.1:{port}, used by {users}"));
+        }
+
+        foreach (var site in st.Sites)
+            foreach (var w in site.Workers)
+            {
+                var wid = Stack.WorkerId(site.Name, w.Name);
+                services.Add(new ServiceDto(wid, $"{site.Name}: {w.Name}", Of(wid), null, true,
+                    $"worker, {(w.EverySeconds > 0 ? $"every {w.EverySeconds} s: " : "")}{w.Command}" + (w.Enabled ? ", starts with the web server" : "")));
+            }
+
         foreach (var branch in _s.BranchesInUse.OrderByDescending(b => b, VersionUtil.Comparer))
         {
             var workers = _s.Supervisor.All.Where(w => w.Spec.Id.StartsWith($"php-{branch}-")).ToList();
@@ -68,14 +84,22 @@ public sealed class StackBackend : IDashboardBackend, IDevContext
 
         var sites = st.Sites.Select(x => new SiteDto(x.Name, _s.Domain(x.Name),
             $"{(x.Https ? "https" : "http")}://{_s.Domain(x.Name)}", x.Root, x.PublicDir, x.Php, x.Https, RhapsodyCli.IsRhapsodyProject(x.Root),
-            RhapsodyCli.IsRhapsodyProject(x.Root) ? RhapsodyUpdates.InstalledVersion(x.Root) : null)).ToArray();
+            RhapsodyCli.IsRhapsodyProject(x.Root) ? RhapsodyUpdates.InstalledVersion(x.Root) : null,
+            x.Db, _s.SiteDbSeries(x), _s.SiteDbSeries(x) is { } sd ? _s.DbPublicPort(sd) : 0, x.Server, _s.ServerOf(x),
+            x.Workers.Select(w => new WorkerDto(w.Name, w.Command, w.EverySeconds, w.Enabled)).ToArray(),
+            _s.IsShared(x.Name), _s.IsShared(x.Name) ? st.SharePorts[x.Name] : 0)).ToArray();
 
         var settings = new SettingsDto(st.Tld, st.WebServer.ToString(), st.DefaultPhp, PhpResolver.SupportedBranches,
             st.HttpPort, st.HttpsPort, st.MariaDbPort, st.RedisPort, st.SmtpPort, st.MailUiPort, st.ResolveSitesRoot(),
             _s.Paths.Root, _s.Paths.Logs,
-            _s.InstalledPhpBranches().ToDictionary(b => b, b => _s.InstalledPkg("php", b).Version), RhapsodyScaffold.MinPhp);
+            _s.InstalledPhpBranches().ToDictionary(b => b, b => _s.InstalledPkg("php", b).Version), RhapsodyScaffold.MinPhp,
+            _s.InstalledSeries("mariadb").Concat(_s.Installer.Bundle?.Entries.Where(e => e.Id == "mariadb").Select(e => e.Series) ?? Array.Empty<string>())
+                .Distinct().OrderByDescending(x => x, VersionUtil.Comparer).ToArray(),
+            _s.DefaultDbSeries);
 
-        return new DashboardState(services.ToArray(), sites, settings, HostsFile.CanWrite(), OperatingSystem.IsWindows(), CanPickFolder, _opener.CanOpen, RhapsodyTools);
+        return new DashboardState(services.ToArray(), sites, settings, HostsFile.CanWrite(), Platform.HostsNeedsGrant, CanPickFolder, _opener.CanOpen, RhapsodyTools,
+            new CliShimsDto(UserPath.IsAvailable, _s.CliOnPath, _s.ShimsDir), Platform.IsLinux,
+            new ShareDto(LanShare.Addresses().ToArray(), st.SharePasswordOn, LanShare.User, st.SharePasswordOn ? st.SharePassword : ""));
 
         string Of(string id) => StateName(_s.Supervisor.Get(id)?.State ?? ServiceState.Stopped);
     }
@@ -97,14 +121,14 @@ public sealed class StackBackend : IDashboardBackend, IDevContext
             sb.AppendLine($"{w.Spec.Name}: {StateName(w.State)}, port {w.Spec.ReadyPort} {(PortProbe.IsOpen(w.Spec.ReadyPort ?? 0) ? "open" : "NOT open")}");
         try
         {
-            var cgi = Path.Combine(_s.PhpDir(site.Php), "php-cgi.exe");
+            var cgi = _s.PhpServerExe(site.Php);
             if (File.Exists(cgi))
             {
                 var v = await ProcessRunner.RunAsync(cgi, new[] { "-v" }, _s.PhpDir(site.Php), _s.PhpEnv(site.Php).ToDictionary(k => k.Key, k => k.Value), TimeSpan.FromSeconds(15), ct);
-                sb.AppendLine($"php-cgi -v: exit code {v.ExitCode}{(v.Output.Trim().Length == 0 ? ", printed nothing (a missing DLL or a crash looks like this)" : "")}");
+                sb.AppendLine($"{Path.GetFileName(cgi)} -v: exit code {v.ExitCode}{(v.Output.Trim().Length == 0 ? ", printed nothing (a missing DLL or a crash looks like this)" : "")}");
                 if (v.Output.Trim().Length > 0) sb.AppendLine(string.Join("\n", v.Output.Trim().Split('\n').Take(8).Select(l => "  " + l.TrimEnd())));
             }
-            else sb.AppendLine($"php-cgi.exe is NOT in {_s.PhpDir(site.Php)}");
+            else sb.AppendLine($"{Path.GetFileName(cgi)} is NOT in {_s.PhpDir(site.Php)}");
         }
         catch (Exception ex) { sb.AppendLine("php-cgi -v could not run: " + ex.Message); }
         sb.AppendLine($"Ports: {_s.Settings.HttpPort} {(PortProbe.IsOpen(_s.Settings.HttpPort) ? "open" : "NOT open")}, {_s.Settings.HttpsPort} {(PortProbe.IsOpen(_s.Settings.HttpsPort) ? "open" : "NOT open")}");
@@ -271,6 +295,8 @@ public sealed class StackBackend : IDashboardBackend, IDevContext
         yield return ("php-error", "php_error.log", "PHP", "errors and warnings from your code",
             Path.Combine(_s.Paths.Data, "php-tmp", "php_error.log"), branches.Count > 0 ? $"php-{branches[0]}" : null);
         yield return ("mariadb", "mariadb.log", "MariaDB", "database server output", Path.Combine(logs, "mariadb.log"), "mariadb");
+        foreach (var x in _s.ExtraDbSeriesInUse)
+            yield return (Stack.ExtraDbId(x), $"mariadb-{x}.log", "MariaDB", $"MariaDB {x} output", Path.Combine(logs, $"mariadb-{x}.log"), Stack.ExtraDbId(x));
         yield return ("redis", "redis.log", "Redis", "cache server output", Path.Combine(logs, "redis.log"), "redis");
         yield return ("mailpit", "mailpit.log", "Mailpit", "mail catcher output", Path.Combine(logs, "mailpit.log"), "mailpit");
     }
@@ -305,7 +331,7 @@ public sealed class StackBackend : IDashboardBackend, IDevContext
         ["php"] = "The default is used for new sites, phpMyAdmin and the mail inbox. Each site can pick its own.",
         ["apache"] = "Used when Apache is your web server.",
         ["nginx"] = "Used when nginx is your web server.",
-        ["mariadb"] = "Each version keeps its own databases, so switching never touches your data."
+        ["mariadb"] = "Each version keeps its own databases, so switching never touches your data. The active one is the default; each site can pick another on the Sites page."
     };
 
     public async Task<ComponentDto[]> GetVersionsAsync(CancellationToken ct)
@@ -336,7 +362,7 @@ public sealed class StackBackend : IDashboardBackend, IDevContext
                 var ver = (installed.Contains(sr) ? _s.InstalledPkg(id, sr).Version : null)
                     ?? bundled.GetValueOrDefault(sr)?.Version
                     ?? onl?.Version ?? sr;
-                var inUse = id == "php" && _s.Settings.Sites.Any(x => x.Php == sr);
+                var inUse = (id == "php" && _s.Settings.Sites.Any(x => x.Php == sr)) || (id == "mariadb" && _s.Settings.Sites.Any(x => x.Db == sr));
                 var have = installed.Contains(sr) ? _s.InstalledPkg(id, sr).Version : null;
                 var update = have != null && onl != null && Stack.UpdatableIds.Contains(id) && VersionUtil.Compare(onl.Version, have) > 0 ? onl.Version : null;
                 return new VersionDto(sr, ver, installed.Contains(sr), bundled.ContainsKey(sr), onl != null,
@@ -360,14 +386,39 @@ public sealed class StackBackend : IDashboardBackend, IDevContext
     {
         var root = (r.Root ?? "").Trim().Trim('"');
         // Blank or "/" means "serve the project folder itself" (Rhapsody). A folder name means exactly that folder. No guessing.
-        await _s.AddSiteAsync(new Site { Name = (r.Name ?? "").Trim().ToLowerInvariant(), Root = root, PublicDir = r.PublicDir ?? "", Php = r.Php, Https = r.Https ?? true }, p, ct);
+        await _s.AddSiteAsync(new Site { Name = (r.Name ?? "").Trim().ToLowerInvariant(), Root = root, PublicDir = r.PublicDir ?? "", Php = r.Php, Https = r.Https ?? true }, p, ct, useManifest: true);
     });
+
+    public ManifestSavedDto SaveSiteManifest(string name) => new(_s.WriteManifest(name));
+
+    public void SetCliShims(bool on) { _s.SetCliOnPath(on); Changed?.Invoke(); }
+
+    public Task SetSiteSharedAsync(string name, bool on, IProgress<string> p, CancellationToken ct) =>
+        Run(on ? $"Sharing {name} on your network" : $"Stopping sharing of {name}", async () =>
+        {
+            foreach (var note in await _s.SetSiteSharedAsync(name, on, p, ct)) p.Report(note);
+        });
+
+    public Task SetSharePasswordAsync(bool on, IProgress<string> p, CancellationToken ct) =>
+        Run(on ? "Turning on the password for shared sites" : "Turning off the password for shared sites", () => _s.SetSharePasswordAsync(on, p, ct));
 
     public Task SetSitePhpAsync(string name, string php, IProgress<string> p, CancellationToken ct) => Run($"Switching {name} to PHP {php}", async () =>
     {
         var site = _s.Settings.Sites.FirstOrDefault(x => x.Name == name) ?? throw new ArgumentException($"No site named '{name}'");
         await _s.AddSiteAsync(new Site { Name = site.Name, Root = site.Root, PublicDir = site.PublicDir, Https = site.Https, Php = php }, p, ct);
     });
+
+    public Task SetSiteDbAsync(string name, string series, bool copyData, IProgress<string> p, CancellationToken ct) => Run($"Switching {name} database", async () =>
+    {
+        foreach (var note in await _s.SetSiteDbAsync(name, series, copyData, p, ct)) p.Report(note);
+    });
+
+    public Task SetSiteWebAsync(string name, string server, IProgress<string> p, CancellationToken ct) =>
+        Run($"Switching {name} web server", () => _s.SetSiteServerAsync(name, server, p, ct));
+
+    public Task SetSiteWorkersAsync(string name, WorkerDto[] workers, IProgress<string> p, CancellationToken ct) =>
+        Run($"Saving {name} workers", () => _s.SetSiteWorkersAsync(name,
+            workers.Select(w => new SiteWorker { Name = w.Name, Command = w.Command, EverySeconds = w.EverySeconds, Enabled = w.Enabled }), p, ct));
 
     public Task RemoveSiteAsync(string name, IProgress<string> p, CancellationToken ct) => Run("Removing site", () => _s.RemoveSiteAsync(name, p, ct));
 
@@ -451,10 +502,19 @@ public sealed class StackBackend : IDashboardBackend, IDevContext
 
     public Task GrantHostsAccessAsync(IProgress<string> p, CancellationToken ct) => Run("Granting hosts-file access", async () =>
     {
-        p.Report("Waiting for Windows approval...");
+        p.Report(Platform.IsWindows ? "Waiting for Windows approval..." : "Waiting for your password...");
         await HostsFile.GrantCurrentUserAccessAsync();
         await _s.ApplyAsync(p, ct);
     });
+
+    public async Task<SystemSetupDto> GetSystemSetupAsync(CancellationToken ct)
+    {
+        if (!Platform.IsLinux) return new SystemSetupDto(false, Array.Empty<string>(), Array.Empty<string>(), Array.Empty<string>(), false, "");
+        var plan = await _s.LinuxSetupPlanAsync(ct);
+        return new SystemSetupDto(true, plan.Missing, plan.Packages, plan.Conflicts, plan.CanInstall, plan.ManualCommand);
+    }
+    public Task SetUpSystemAsync(IProgress<string> p, CancellationToken ct) => Run("Setting up this computer", () => _s.LinuxSetupAsync(p, ct));
+    public Task ResolveConflictsAsync(IProgress<string> p, CancellationToken ct) => Run("Stopping system services", () => _s.ResolveConflictsAsync(p, ct));
 
     // ------------------------------------------------------------------- AI helper
     public AiConfigDto GetAi() => _ai.Config();

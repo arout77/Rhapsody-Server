@@ -35,6 +35,7 @@ void Eq<T>(T expected, T actual) { if (!EqualityComparer<T>.Default.Equals(expec
 
 var tmpRoot = Path.Combine(Path.GetTempPath(), "rhapsody-server-tests-" + Guid.NewGuid().ToString("N")[..8]);
 Directory.CreateDirectory(tmpRoot);
+Platform.Pretend = true;   // the existing sections build Windows-style fixtures (zips of .exe files); the Linux sections turn this off
 
 static byte[] MakeZip(params (string path, string content)[] files)
 {
@@ -152,6 +153,447 @@ CheckS("Apply writes once then no-ops; CanWrite reflects reality", () =>
     True(HostsFile.Apply(new[] { "x.test" }, f)); True(!HostsFile.Apply(new[] { "x.test" }, f));
 });
 
+Platform.Pretend = null;
+Console.WriteLine("Platform (Linux and Windows behaviour, tested on any machine)");
+CheckS("default home: Windows keeps AppData; Linux follows XDG, then ~/.local/share", () =>
+{
+    Eq("/home/a/.local/share/rhapsody-server".Replace('/', Path.DirectorySeparatorChar), Platform.DefaultHome(k => k == "HOME" ? "/home/a" : null, windows: false));
+    Eq("/x/data/rhapsody-server".Replace('/', Path.DirectorySeparatorChar), Platform.DefaultHome(k => k == "XDG_DATA_HOME" ? "/x/data" : "/home/a", windows: false));
+    Eq("/home/a/.local/share/rhapsody-server".Replace('/', Path.DirectorySeparatorChar), Platform.DefaultHome(k => k == "XDG_DATA_HOME" ? "relative/path" : "/home/a", windows: false));   // a relative XDG value is ignored, as the spec says
+    True(Platform.DefaultHome(null, windows: true).EndsWith("RhapsodyServer"));
+    Eq("/etc/hosts", Platform.HostsPath(windows: false)); True(Platform.HostsPath(windows: true).EndsWith("hosts"));
+});
+CheckS("hosts access: Windows asks UAC via icacls; Linux asks pkexec for an ACL on this user only, and refuses odd user names", () =>
+{
+    var w = Platform.HostsGrantCommand("C:\\hosts", "andre", windows: true);
+    Eq("icacls", w.Exe); True(w.Elevate && w.Args[1] == "/grant" && w.Args[2].EndsWith("\\andre:M"));
+    var l = Platform.HostsGrantCommand("/etc/hosts", "andre", windows: false);
+    Eq("pkexec", l.Exe); Eq("setfacl|-m|u:andre:rw|/etc/hosts", string.Join("|", l.Args)); True(!l.Elevate);
+    Eq("pkexec|chown|andre|/etc/hosts", "pkexec|" + string.Join("|", Platform.HostsGrantCommand("/etc/hosts", "andre", windows: false, setfaclAvailable: false).Args));
+    foreach (var bad in new[] { "", "a b", "a;rm", "$(x)", "../x", new string('a', 70) })
+    { try { Platform.HostsGrantCommand("/etc/hosts", bad, windows: false); throw new Exception("should refuse: " + bad); } catch (ArgumentException) { } }
+    Eq("xdg-open", Platform.OpenerProgram(windows: false, mac: false)); Eq("open", Platform.OpenerProgram(windows: false, mac: true)); Eq("explorer.exe", Platform.OpenerProgram(windows: true));
+});
+CheckS("hosts file merge keeps Unix line endings and the rest of /etc/hosts untouched", () =>
+{
+    var etc = "127.0.0.1 localhost\n127.0.1.1 mybox\n::1 ip6-localhost\n";
+    var merged = HostsFile.Merge(etc, new[] { "b.test", "a.test" });
+    True(merged.StartsWith(etc) && !merged.Contains('\r') && merged.Contains("127.0.0.1 a.test\n127.0.0.1 b.test"));
+    Eq(etc, HostsFile.Merge(merged, Array.Empty<string>()));
+});
+CheckS("Linux connection lookup: finds the socket inode of one connection in /proc/net/tcp text", () =>
+{
+    const string tcp = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n" +
+        "   0: 0100007F:E2A0 0100007F:0CEA 01 00000000:00000000 00:00000000 00000000  1000        0 424242 1 0000000000000000 100 0 0 10 0\n" +
+        "   1: 0100007F:0CEA 0100007F:E2A0 01 00000000:00000000 00:00000000 00000000  1000        0 424243 1 0000000000000000 100 0 0 10 0\n";
+    Eq(424242L, LinuxConnectionOwners.FindInode(tcp, 0xE2A0, 0x0CEA));
+    Eq(null, LinuxConnectionOwners.FindInode(tcp, 0xE2A0, 80)); Eq(null, LinuxConnectionOwners.FindInode("", 1, 2));
+    Eq(null, new LinuxConnectionOwners().Lookup(1, 2).Pid);                  // nothing owns this: no crash, no answer
+});
+CheckS("file-based key protection round-trips, is not plain text, rejects tampering, and the key file is private (Linux)", () =>
+{
+    var dir = Path.Combine(tmpRoot, "keyprot"); Directory.CreateDirectory(dir);
+    var kf = Path.Combine(dir, "ai-keys.key");
+    var prot = new FileSecretProtector(kf);
+    var secret = System.Text.Encoding.UTF8.GetBytes("sk-test-1234567890");
+    var blob = prot.Protect(secret);
+    True(!blob.AsSpan().IndexOf(secret).Equals(0) && System.Text.Encoding.UTF8.GetString(blob).IndexOf("sk-test", StringComparison.Ordinal) < 0);
+    Eq("sk-test-1234567890", System.Text.Encoding.UTF8.GetString(new FileSecretProtector(kf).Unprotect(blob)));   // a new instance reads the same key file
+    blob[^1] ^= 1;
+    try { prot.Unprotect(blob); throw new Exception("tampering went unnoticed"); } catch (System.Security.Cryptography.CryptographicException) { }
+    if (!OperatingSystem.IsWindows()) Eq(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(kf));
+    var store = new AiKeyStore(Path.Combine(dir, "ai-keys.json"));           // the default protector is chosen by OS
+    store.Set("groq", "https://api.groq.com", "sk-live-abc");
+    Eq("sk-live-abc", store.Get("groq", "https://api.groq.com")); Eq(null, store.Get("groq", "https://evil.example"));
+});
+CheckS("desktop folder opener: only offered where the opener program exists; Windows keeps Explorer", () =>
+{
+    True(FolderOpeners.Create() is ShellFolderOpener == OperatingSystem.IsWindows());
+    True(Platform.ProgramExists("sh", "/bin:/usr/bin") == OperatingSystem.IsLinux() || OperatingSystem.IsWindows() || OperatingSystem.IsMacOS());
+    True(!Platform.ProgramExists("definitely-not-a-program", "/bin"));
+});
+Console.WriteLine("Linux components");
+CheckS("distro family from os-release: Ubuntu, Mint, Debian, Fedora", () =>
+{
+    Eq(LinuxFamily.Debian, LinuxComponents.FamilyOf("NAME=\"Ubuntu\"\nID=ubuntu\nID_LIKE=debian\n"));
+    Eq(LinuxFamily.Debian, LinuxComponents.FamilyOf("ID=linuxmint\nID_LIKE=\"ubuntu debian\"\n"));
+    Eq(LinuxFamily.Debian, LinuxComponents.FamilyOf("ID=debian\n"));
+    Eq(LinuxFamily.Fedora, LinuxComponents.FamilyOf("ID=fedora\nVERSION_ID=41\n"));
+    Eq(LinuxFamily.Unknown, LinuxComponents.FamilyOf("ID=arch\n"));
+});
+CheckS("system PHP: Sury names, Remi folders, plain Fedora php; newest first; FPM optional", () =>
+{
+    var files = new HashSet<string> { "/usr/bin/php8.3", "/usr/sbin/php-fpm8.3", "/usr/bin/php8.4", "/opt/remi/php82/root/usr/bin/php", "/opt/remi/php82/root/usr/sbin/php-fpm" };
+    IEnumerable<string> Dir(string d) => d switch
+    {
+        "/usr/bin" => new[] { "/usr/bin/php8.3", "/usr/bin/php8.4", "/usr/bin/php", "/usr/bin/phpize8.3", "/usr/bin/php-config" },
+        "/opt/remi" => new[] { "/opt/remi/php82", "/opt/remi/other" },
+        _ => Array.Empty<string>()
+    };
+    var l = LinuxComponents.FindPhp(files.Contains, Dir);
+    Eq("8.4,8.3,8.2", string.Join(",", l.Select(x => x.Branch)));
+    Eq(null, l[0].Fpm); Eq("/usr/sbin/php-fpm8.3", l[1].Fpm); Eq("/opt/remi/php82/root/usr/sbin/php-fpm", l[2].Fpm); Eq("remi", l[2].Source);
+    var plain = LinuxComponents.FindPhp(new HashSet<string> { "/usr/bin/php", "/usr/sbin/php-fpm" }.Contains, _ => Array.Empty<string>());
+    Eq("?", plain.Single().Branch); Eq("/usr/sbin/php-fpm", plain.Single().Fpm);
+});
+CheckS("system web servers and Redis: Debian vs Fedora names and module folders", () =>
+{
+    Eq("/usr/lib/apache2/modules", LinuxComponents.FindApache(new HashSet<string> { "/usr/sbin/apache2" }.Contains)!.ModuleDir);
+    Eq("/usr/lib64/httpd/modules", LinuxComponents.FindApache(new HashSet<string> { "/usr/sbin/httpd" }.Contains)!.ModuleDir);
+    Eq(null, LinuxComponents.FindApache(_ => false)); Eq(null, LinuxComponents.FindNginx(_ => false));
+    Eq("/usr/sbin/nginx", LinuxComponents.FindNginx(new HashSet<string> { "/usr/sbin/nginx" }.Contains)!.Exe);
+    Eq("/usr/bin/valkey-server", LinuxComponents.FindRedis(new HashSet<string> { "/usr/bin/valkey-server" }.Contains)!.Exe);
+});
+CheckS("install commands: apt/dnf through pkexec, package names validated, per-family names", () =>
+{
+    var a = LinuxComponents.InstallCommand(LinuxFamily.Debian, LinuxComponents.PackagesFor(LinuxFamily.Debian, "php", "8.4"))!.Value;
+    Eq("pkexec", a.Exe); Eq("apt-get|install|-y|php8.4-cli", string.Join("|", a.Args.Take(4))); True(a.Args.Contains("php8.4-fpm"));
+    var f = LinuxComponents.InstallCommand(LinuxFamily.Fedora, LinuxComponents.PackagesFor(LinuxFamily.Fedora, "php", "8.4"))!.Value;
+    Eq("dnf", f.Args[0]); True(f.Args.Contains("php84-php-fpm"));
+    Eq("httpd,mod_ssl", string.Join(",", LinuxComponents.PackagesFor(LinuxFamily.Fedora, "apache")));
+    Eq(null, LinuxComponents.InstallCommand(LinuxFamily.Unknown, new[] { "nginx" })); Eq(null, LinuxComponents.InstallCommand(LinuxFamily.Debian, Array.Empty<string>()));
+    try { LinuxComponents.InstallCommand(LinuxFamily.Debian, new[] { "nginx; rm -rf /" }); throw new Exception("should refuse"); } catch (ArgumentException) { }
+    try { LinuxComponents.PackagesFor(LinuxFamily.Debian, "php", "8.4 && x"); throw new Exception("should refuse"); } catch (ArgumentException) { }
+});
+CheckS("first-run setup: only what is missing; Debian installs with services held off and switches the new ones off; Fedora is plain dnf", () =>
+{
+    Eq("php8.5-cli,php8.5-fpm", string.Join(",", LinuxComponents.SetupPackages(LinuxFamily.Debian, false, false, false, true, "8.5").Take(2)));
+    Eq("nginx,redis-server", string.Join(",", LinuxComponents.SetupPackages(LinuxFamily.Debian, true, false, true, false, null)));
+    True(LinuxComponents.SetupPackages(LinuxFamily.Debian, false, false, false, true, null).Contains("php-fpm"), "no PHP at all: the distro's default");
+    Eq(0, LinuxComponents.SetupPackages(LinuxFamily.Debian, false, false, false, false, null).Count);
+    Eq("libnss3-tools", string.Join(",", LinuxComponents.SetupPackages(LinuxFamily.Debian, false, false, false, false, null, true)));
+    Eq("nss-tools", string.Join(",", LinuxComponents.SetupPackages(LinuxFamily.Fedora, false, false, false, false, null, true)));
+    var d = LinuxComponents.SetupCommand(LinuxFamily.Debian, new[] { "php8.5-fpm", "redis-server" })!.Value;
+    Eq("pkexec", d.Exe); Eq("sh|-c", string.Join("|", d.Args.Take(2))); Eq("sh|php8.5-fpm|redis-server", string.Join("|", d.Args.Skip(3)));
+    True(d.Args[2].Contains("policy-rc.d") && d.Args[2].Contains("exit 101"), "services are not started by the install");
+    True(d.Args[2].Contains("for u in php8.5-fpm redis-server;") && d.Args[2].Contains("disable --now"), "and the ones it installed are switched off");
+    True(!d.Args[2].Contains("php8.5-fpm redis-server redis"), "only its own units");
+    True(LinuxComponents.SetupCommand(LinuxFamily.Debian, new[] { "php-fpm" })!.Value.Args[2].Contains("list-unit-files 'php*-fpm.service'"), "the generic php-fpm's unit name is looked up");
+    Eq("dnf", LinuxComponents.SetupCommand(LinuxFamily.Fedora, new[] { "redis" })!.Value.Args[0]);
+    Eq(null, LinuxComponents.SetupCommand(LinuxFamily.Unknown, new[] { "nginx" })); Eq(null, LinuxComponents.SetupCommand(LinuxFamily.Debian, Array.Empty<string>()));
+    try { LinuxComponents.SetupCommand(LinuxFamily.Debian, new[] { "nginx; reboot" }); throw new Exception("should refuse"); } catch (ArgumentException) { }
+});
+CheckS("system services in the way: only the known names, aliases skipped, disable command refuses anything else", () =>
+{
+    var list = "apache2.service            enabled  enabled\nredis.service              alias    -\nredis-server.service       enabled  enabled\nmariadb.service            disabled enabled\nssh.service                enabled  enabled\nphp8.5-fpm.service         enabled  enabled\n";
+    Eq("apache2,redis-server,mariadb", string.Join(",", LinuxComponents.ConflictCandidates(list)));
+    Eq(0, LinuxComponents.ConflictCandidates("").Count);
+    var c = LinuxComponents.DisableUnitsCommand(new[] { "apache2", "mariadb", "apache2" })!.Value;
+    Eq("pkexec", c.Exe); Eq("sh|apache2|mariadb", string.Join("|", c.Args.Skip(3))); True(c.Args[2].Contains("systemctl disable --now"));
+    Eq(null, LinuxComponents.DisableUnitsCommand(Array.Empty<string>()));
+    try { LinuxComponents.DisableUnitsCommand(new[] { "ssh" }); throw new Exception("should refuse"); } catch (ArgumentException) { }
+});
+CheckS("php.ini on Linux: mysqlnd and pdo load before mysqli / pdo_mysql, once each", () =>
+{
+    var ini = ConfigWriter.PhpIni("8.5", "/p", "/t", new Settings(), new PhpIniOptions(new[] { "curl", "mbstring", "mysqli", "pdo_mysql", "pdo" }, false, Linux: true, LoadFirst: new[] { "mysqlnd", "pdo" }));
+    var lines = ini.Split('\n').Select(l => l.Trim()).Where(l => l.StartsWith("extension=")).ToList();
+    Eq("extension=mysqlnd,extension=pdo,extension=curl,extension=mbstring,extension=mysqli,extension=pdo_mysql", string.Join(",", lines));
+    Eq("extension=curl,extension=mbstring,extension=mysqli", string.Join(",", ConfigWriter.PhpIni("8.5", "/p", "/t", new Settings(), new PhpIniOptions(new[] { "mysqli", "curl", "mbstring" }, false, Linux: true)).Split('\n').Select(l => l.Trim()).Where(l => l.StartsWith("extension="))));
+});
+CheckS("PHP extensions: Composer's phar and friends are always on when this PHP has them as files, and left out when it doesn't (Windows builds them in)", () =>
+{
+    var linux = new[] { "curl", "mbstring", "mysqli", "openssl", "phar", "ctype", "tokenizer", "iconv", "xml", "gd" };
+    var on = PhpExtensions.Effective(new[] { "gd" }, "8.5", linux);
+    True(new[] { "phar", "ctype", "tokenizer", "iconv", "xml" }.All(on.Contains), "present as files: switched on");
+    Eq("curl,mbstring,mysqli,openssl", string.Join(",", PhpExtensions.Effective(null, "8.5", new[] { "curl", "mbstring", "mysqli", "openssl" })));
+});
+CheckS("MariaDB tarball name and URL", () =>
+{
+    Eq("mariadb-11.8.2-linux-systemd-x86_64.tar.gz", LinuxComponents.MariaDbTarball("11.8.2"));
+    True(LinuxComponents.MariaDbUrl("11.8.2").EndsWith("/bintar-linux-systemd-x86_64/mariadb-11.8.2-linux-systemd-x86_64.tar.gz"));
+});
+CheckS("tar.gz install: unpacks, flattens the wrapper folder, keeps the execute bit", () =>
+{
+    if (OperatingSystem.IsWindows()) return;
+    var work = Path.Combine(tmpRoot, "tar"); Directory.CreateDirectory(work);
+    var src = Path.Combine(work, "src", "pkg-1.0", "bin"); Directory.CreateDirectory(src);
+    var exe = Path.Combine(src, "tool"); File.WriteAllText(exe, "#!/bin/sh\necho hi\n");
+    File.SetUnixFileMode(exe, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+    var tgz = Path.Combine(work, "pkg.tar.gz");
+    using (var o = File.Create(tgz)) using (var gz = new System.IO.Compression.GZipStream(o, System.IO.Compression.CompressionMode.Compress))
+        System.Formats.Tar.TarFile.CreateFromDirectory(Path.Combine(work, "src"), gz, includeBaseDirectory: false);
+    var dest = Path.Combine(work, "out");
+    Installer.ExtractFlatten(tgz, dest, null, PackageKind.TarGz);
+    True(File.Exists(Path.Combine(dest, "bin", "tool")), "flattened");
+    True((File.GetUnixFileMode(Path.Combine(dest, "bin", "tool")) & UnixFileMode.UserExecute) != 0, "exec bit kept");
+    Eq("mariadb-1.tar.gz", new Package("mariadb", "MariaDB", "1.0", "1", "", PackageKind.TarGz, "bin/x").CacheFile);
+});
+CheckS("version text from nginx, Apache and PHP", () =>
+{
+    Eq("1.24.0", LinuxComponents.ParseNginxVersion("nginx version: nginx/1.24.0 (Ubuntu)"));
+    Eq("2.4.58", LinuxComponents.ParseApacheVersion("Server version: Apache/2.4.58 (Ubuntu)\nServer built: x"));
+    Eq("8.3.6", LinuxComponents.ParsePhpVersion("8.3.6")); Eq(null, LinuxComponents.ParseNginxVersion("nope"));
+});
+CheckS("links: PHP, nginx, Apache and Redis map to fixed names (php-fpm, nginx, httpd, modules, conf/mime.types)", () =>
+{
+    var php = LinuxComponents.PhpLinks(new SystemPhp("8.3", "/usr/bin/php8.3", "/usr/sbin/php-fpm8.3", "debian"), "/usr/lib/php/20230831");
+    Eq("/usr/sbin/php-fpm8.3", php["php-fpm"]); Eq("/usr/lib/php/20230831", php["ext"]); Eq("/usr/bin/php8.3", php["php"]);
+    Eq(false, LinuxComponents.PhpLinks(new SystemPhp("8.3", "/usr/bin/php8.3", null, "debian"), null).ContainsKey("php-fpm"));
+    var ap = LinuxComponents.ApacheLinks(new SystemTool("apache", "/usr/sbin/apache2", "/usr/lib/apache2/modules"), f => f == "/etc/apache2/mime.types");
+    Eq("/usr/sbin/apache2", ap["httpd"]); Eq("/usr/lib/apache2/modules", ap["modules"]); Eq("/etc/apache2/mime.types", ap["conf/mime.types"]);
+    var ng = LinuxComponents.NginxLinks(new SystemTool("nginx", "/usr/sbin/nginx"), f => f == "/etc/nginx/mime.types");
+    Eq("/usr/sbin/nginx", ng["nginx"]); Eq("/etc/nginx/mime.types", ng["conf/mime.types"]);
+    var rd = LinuxComponents.RedisLinks(new SystemTool("redis", "/usr/bin/valkey-server"), f => f == "/usr/bin/valkey-cli");
+    Eq("/usr/bin/valkey-cli", rd["redis-cli"]);
+});
+CheckS("system install: a folder of symlinks stands in for the download; a link to nothing is refused", () =>
+{
+    if (OperatingSystem.IsWindows()) return;
+    var d = Path.Combine(tmpRoot, "sys"); Directory.CreateDirectory(d);
+    var real = Path.Combine(d, "real-nginx"); File.WriteAllText(real, "x");
+    var mime = Path.Combine(d, "mime.types"); File.WriteAllText(mime, "types {}");
+    var pkg = new Package("nginx", "nginx", "1.24", "1.24.0", "", PackageKind.System, "nginx",
+        Links: new Dictionary<string, string> { ["nginx"] = real, ["conf/mime.types"] = mime });
+    var dest = Path.Combine(d, "bin", "nginx", "1.24");
+    Installer.LinkSystem(pkg, dest);
+    True(File.Exists(Path.Combine(dest, "nginx")) && File.Exists(Path.Combine(dest, "conf", "mime.types")));
+    Eq(real, new FileInfo(Path.Combine(dest, "nginx")).LinkTarget);
+    var bad = pkg with { Links = new Dictionary<string, string> { ["nginx"] = Path.Combine(d, "missing") } };
+    try { Installer.LinkSystem(bad, Path.Combine(d, "bin", "nginx", "1.99")); throw new Exception("should refuse"); } catch (InvalidOperationException) { }
+});
+CheckS("Linux shapes: fixed names; Windows shapes unchanged", () =>
+{
+    Eq("php-fpm", Catalog.ShapesFor(false)["php"].Exe); Eq("httpd", Catalog.ShapesFor(false)["apache"].Exe); Eq("bin/mariadbd", Catalog.ShapesFor(false)["mariadb"].Exe);
+    Eq("php-cgi.exe", Catalog.ShapesFor(true)["php"].Exe); Eq("bin/httpd.exe", Catalog.ShapesFor(true)["apache"].Exe); Eq("Apache24", Catalog.ShapesFor(true)["apache"].InnerRoot);
+    Eq("mariadb.exe", Util.Exe("mariadb", true)); Eq("mariadb", Util.Exe("mariadb", false));
+    var l = MariaDbResolver.FromArchiveListing("<a href=\"mariadb-11.8.2/\">", windows: false).Single();
+    Eq(PackageKind.TarGz, l.Kind); True(l.Url.Contains("bintar-linux-systemd-x86_64"));
+    Eq(PackageKind.Zip, MariaDbResolver.FromArchiveListing("<a href=\"mariadb-11.8.2/\">", windows: true).Single().Kind);
+});
+CheckS("nginx on Linux: stays in the foreground and keeps its temp folders; the Windows config has neither", () =>
+{
+    var st = new Settings(); var ss = new List<SiteSpec> { new("a.test", "/srv/a", null, "8.3", false, "", "") };
+    var lin = ConfigWriter.Nginx(st, ss, "/n", "/etc/rs/nginx", "/f", tempDir: "/etc/rs/nginx/temp");
+    True(lin.Contains("daemon off;") && lin.Contains("fastcgi_temp_path \"/etc/rs/nginx/temp/fastcgi\";") && lin.Contains("client_body_temp_path"));
+    var win = ConfigWriter.Nginx(st, ss, "C:/n", "C:/rs/nginx", "C:/f");
+    True(!win.Contains("daemon off") && !win.Contains("_temp_path"));
+});
+CheckS("apache on Linux: process model module, FPM backend, built-in modules not loaded; Windows keeps GENERIC", () =>
+{
+    var st = new Settings(); var ss = new List<SiteSpec> { new("a.test", "/srv/a", null, "8.3", false, "", "") };
+    var lin = ConfigWriter.Apache(st, ss, "/a", "/etc/rs/apache", linux: new LinuxApacheOptions("event", new HashSet<string> { "log_config" }));
+    True(lin.Contains("LoadModule mpm_event_module modules/mod_mpm_event.so"));
+    True(lin.Contains("Mutex \"file:/etc/rs/apache/logs\" default"));
+    True(lin.Contains("ProxyFCGIBackendType FPM") && !lin.Contains("GENERIC"));
+    True(!lin.Contains("log_config_module") && lin.Contains("proxy_fcgi_module"));
+    var win = ConfigWriter.Apache(st, ss, "C:/a", "C:/rs/apache");
+    True(win.Contains("ProxyFCGIBackendType GENERIC") && win.Contains("log_config_module") && !win.Contains("mpm_"));
+});
+CheckS("shared sites (nginx): one extra network port, private networks only, password only on that port; unshared sites get none of it", () =>
+{
+    var st = new Settings();
+    var ss = new List<SiteSpec> { new("a.test", "/srv/a", null, "8.3", false, "", "", 0, 8181), new("b.test", "/srv/b", null, "8.3", false, "", "") };
+    var n = ConfigWriter.Nginx(st, ss, "/n", "/etc/rs/nginx", "/f");
+    True(n.Contains("listen 0.0.0.0:8181;") && n.Contains("allow 192.168.0.0/16;") && n.Contains("allow 127.0.0.0/8;") && n.Contains("deny all;"));
+    True(!n.Contains("auth_basic") && !n.Contains("$rs_auth"), "no password unless asked for");
+    Eq(1, n.Split("listen 0.0.0.0:").Length - 1);   // only the one shared site opens a network port
+    st.SharePasswordOn = true;
+    var pw = ConfigWriter.Nginx(st, ss, "/n", "/etc/rs/nginx", "/f");
+    True(pw.Contains("auth_basic \"Rhapsody Server\";") && pw.Contains("auth_basic_user_file \"/etc/rs/nginx/share.htpasswd\";"));
+    var lanBlock = pw[pw.IndexOf("listen 0.0.0.0:8181;", StringComparison.Ordinal)..];
+    lanBlock = lanBlock[..lanBlock.IndexOf("\n    }\n", StringComparison.Ordinal)];
+    True(lanBlock.Contains("auth_basic ") && !pw[..pw.IndexOf("listen 0.0.0.0:8181;", StringComparison.Ordinal)].Contains("auth_basic "), "the password is only on the shared server block");
+    // the site's own .test links and redirects become the address the phone used, on the shared block only
+    True(lanBlock.Contains("sub_filter 'https://a.test' 'http://$http_host';") && lanBlock.Contains("sub_filter '//a.test' '//$http_host';") && lanBlock.Contains("sub_filter_once off;"));
+    True(lanBlock.Contains("sub_filter 'https:\\/\\/a.test' 'http:\\/\\/$http_host';"), "JSON-escaped links too");
+    True(lanBlock.Contains("fastcgi_hide_header Location;") && lanBlock.Contains("add_header Location $rs_loc_0 always;"));
+    True(pw.Contains("map $upstream_http_location $rs_loc_0") && pw.Contains("http://$http_host$rest"));
+    True(!pw[..pw.IndexOf("listen 0.0.0.0:8181;", StringComparison.Ordinal)].Contains("sub_filter"), "the normal .test address is never rewritten");
+    var noSub = ConfigWriter.Nginx(st, ss, "/n", "/etc/rs/nginx", "/f", subFilter: false);
+    True(!noSub.Contains("sub_filter") && noSub.Contains("listen 0.0.0.0:8181;"), "an nginx without the sub module still shares, just without rewriting");
+    var none = ConfigWriter.Nginx(st, new List<SiteSpec> { ss[1] }, "/n", "/etc/rs/nginx", "/f");
+    True(!none.Contains("listen 0.0.0.0:") && !none.Contains("auth_basic"));
+    var back = ConfigWriter.Nginx(st, ss, "/n", "/etc/rs/nginx", "/f", backListen: 8081);
+    True(!back.Contains("listen 0.0.0.0:") && !back.Contains("sub_filter"), "the server behind the front one never opens a network port");
+    var proxied = ConfigWriter.Nginx(new Settings(), new List<SiteSpec> { new("c.test", "/srv/c", null, "8.3", false, "", "", 8081, 8182) }, "/n", "/etc/rs/nginx", "/f");
+    var pLan = proxied[proxied.IndexOf("listen 0.0.0.0:8182;", StringComparison.Ordinal)..];
+    True(pLan.Contains("proxy_set_header Host c.test;") && pLan.Contains("proxy_redirect ~^https?://c\\.test"), "a site on the other server is reached by its own name");
+});
+CheckS("shared sites (apache): own Listen and VirtualHost, ranges instead of 'Require all granted', password modules only when asked", () =>
+{
+    var st = new Settings();
+    var ss = new List<SiteSpec> { new("a.test", "/srv/a", null, "8.3", false, "", "", 0, 8181), new("b.test", "/srv/b", null, "8.3", false, "", "") };
+    var a = ConfigWriter.Apache(st, ss, "/a", "/etc/rs/apache");
+    True(a.Contains("Listen 0.0.0.0:8181") && a.Contains("<VirtualHost *:8181>"));
+    True(a.Contains("Require ip 127.0.0.0/8 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 100.64.0.0/10"));
+    True(!a.Contains("AuthType") && !a.Contains("auth_basic_module"));
+    var lanVhost = a[a.IndexOf("<VirtualHost *:8181>", StringComparison.Ordinal)..];
+    lanVhost = lanVhost[..lanVhost.IndexOf("</VirtualHost>", StringComparison.Ordinal)];
+    True(!lanVhost.Contains("Require all granted"), "the shared port never says 'all granted'");
+    var normal = a[..a.IndexOf("<VirtualHost *:8181>", StringComparison.Ordinal)];
+    True(normal.Contains("Require all granted"), "the normal vhosts keep it");
+    Eq(1, a.Split("Listen 0.0.0.0").Length - 1);
+    st.SharePasswordOn = true;
+    var pw = ConfigWriter.Apache(st, ss, "/a", "/etc/rs/apache");
+    True(pw.Contains("AuthType Basic") && pw.Contains("AuthUserFile \"/etc/rs/apache/share.htpasswd\"") && pw.Contains("<RequireAll>") && pw.Contains("Require valid-user"));
+    foreach (var m in new[] { "authn_core", "authn_file", "auth_basic", "authz_user" }) True(pw.Contains($"LoadModule {m}_module"), m);
+    True(pw.IndexOf("authn_core_module", StringComparison.Ordinal) < pw.IndexOf("auth_basic_module", StringComparison.Ordinal), "authn_core first");
+    var proxied = ConfigWriter.Apache(new Settings(), new List<SiteSpec> { new("c.test", "/srv/c", null, "8.3", false, "", "", 8081, 8182) }, "/a", "/etc/rs/apache");
+    var pv = proxied[proxied.IndexOf("<VirtualHost *:8182>", StringComparison.Ordinal)..];
+    True(pv.Contains("ProxyPass \"/\" \"http://127.0.0.1:8081/\"") && pv.Contains("<Location \"/\">") && pv.Contains("Require ip "), "a site on the other server is restricted too");
+    var back = ConfigWriter.Apache(st, ss, "/a", "/etc/rs/apache", backListen: 8081);
+    True(!back.Contains("Listen 0.0.0.0") && !back.Contains("*:8181"));
+    // the shared vhost rewrites the site's own .test links and redirects; the normal ones never do
+    True(lanVhost.Contains("AddOutputFilterByType SUBSTITUTE") && lanVhost.Contains("Substitute \"s|https?://a\\.test") && lanVhost.Contains("Header always edit Location") && lanVhost.Contains("Header edit Location"));
+    True(lanVhost.Contains("https?:\\\\\\\\/\\\\\\\\/a\\.test"), "JSON-escaped links too");
+    True(!normal.Contains("Substitute"), "the normal .test address is never rewritten");
+    foreach (var m in new[] { "filter", "substitute", "headers" }) True(a.Contains($"LoadModule {m}_module"), m);
+    True(pv.Contains("RequestHeader set Host \"c.test\""), "a site on the other server is reached by its own name");
+});
+CheckS("LAN sharing helpers: htpasswd line, private address test, password shape, firewall rule", () =>
+{
+    Eq("dev:{SHA}W6ph5Mm5Pz8GgiULbPgzG37mj9g=", LanShare.HtpasswdLine("dev", "password"));
+    foreach (var ok in new[] { "10.1.2.3", "172.16.0.1", "172.31.255.1", "192.168.0.9", "169.254.3.3", "100.64.0.1", "100.127.1.1" })
+        True(LanShare.IsPrivate(System.Net.IPAddress.Parse(ok)), ok);
+    foreach (var no in new[] { "8.8.8.8", "172.32.0.1", "172.15.0.1", "100.128.0.1", "100.63.0.1", "192.169.0.1", "127.0.0.1" })
+        True(!LanShare.IsPrivate(System.Net.IPAddress.Parse(no)), no);
+    True(!LanShare.IsPrivate(System.Net.IPAddress.Parse("fe80::1")));
+    var pw = LanShare.NewPassword();
+    Eq(8, pw.Length); True(pw.All(c => "abcdefghjkmnpqrstuvwxyz23456789".Contains(c)));
+    True(LanShare.NewPassword() != LanShare.NewPassword());
+    var fw = LanShare.FirewallCommand(8180);
+    True(fw.Elevate && fw.Exe == "netsh" && fw.Args.Contains("localport=8180-8279") && fw.Args.Contains("remoteip=LocalSubnet"));
+    True(LanShare.Addresses().All(a => LanShare.IsPrivate(System.Net.IPAddress.Parse(a.Address))), "only private addresses are ever offered");
+});
+CheckS("PHP-FPM pool: one child on a loopback port; php.ini on Linux uses plain extension names even for 7.1", () =>
+{
+    var f = ConfigWriter.PhpFpm("8.3", 9830, "/l/p.pid", "/l/e.log");
+    True(f.Contains("listen = 127.0.0.1:9830") && f.Contains("pm = static") && f.Contains("pm.max_children = 1") && f.Contains("daemonize = no") && f.Contains("clear_env = no"));
+    var ini = ConfigWriter.PhpIni("7.1", "/p", "/t", new Settings(), new PhpIniOptions(new[] { "gd" }, true, Linux: true));
+    True(ini.Contains("extension=gd") && !ini.Contains(".dll") && ini.Contains("zend_extension=opcache"));
+    True(ConfigWriter.PhpIni("7.1", "C:/p", "C:/t", new Settings(), new PhpIniOptions(new[] { "gd" }, true)).Contains("php_gd2.dll"));
+});
+CheckS("MariaDB on Linux: own socket per series; initialiser told where it lives and root stays passwordless over TCP; Windows unchanged", () =>
+{
+    True(ConfigWriter.MyIni("/b", "/d", 3306, "/s/11.8.sock").Contains("socket=/s/11.8.sock"));
+    True(!ConfigWriter.MyIni("C:/b", "C:/d", 3306).Contains("socket"));
+    Eq("--datadir=C:/d", string.Join("|", LinuxComponents.MariaDbInstallDbArgs(true, "C:/b", "C:/d")));
+    var l = LinuxComponents.MariaDbInstallDbArgs(false, "/b", "/d");
+    True(l.Contains("--basedir=/b") && l.Contains("--auth-root-authentication-method=normal") && l.Contains("--no-defaults"));
+    Eq("bin/mariadb-install-db.exe", LinuxComponents.MariaDbInstallDbCandidates(true)[0]); Eq("scripts/mariadb-install-db", LinuxComponents.MariaDbInstallDbCandidates(false)[0]);
+});
+Check("Linux terminal shims: the php script picks the PHP by .php-version, then site, then default (run for real)", async () =>
+{
+    if (OperatingSystem.IsWindows()) return;
+    var root = Path.Combine(tmpRoot, "shx"); Directory.CreateDirectory(root);
+    foreach (var b in new[] { "8.2", "8.3", "8.4" })
+    {
+        var d = Path.Combine(root, "bin", "php", b); Directory.CreateDirectory(d);
+        var fake = Path.Combine(d, "php"); File.WriteAllText(fake, $"#!/bin/sh\necho \"php{b} PHPRC=$PHPRC SCAN=[$PHP_INI_SCAN_DIR] ARGS=$*\"\n");
+        File.SetUnixFileMode(fake, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+    }
+    var proj = Path.Combine(root, "my proj"); var sub = Path.Combine(proj, "src", "deep"); Directory.CreateDirectory(sub);
+    var other = Path.Combine(root, "other"); Directory.CreateDirectory(other);
+    var versioned = Path.Combine(root, "pinned"); Directory.CreateDirectory(versioned); File.WriteAllText(Path.Combine(versioned, ".php-version"), "8.2\r\n");
+    var shims = Path.Combine(root, "shims");
+    new CliShims(shims).Write(new[] { new CliShims.Site(proj, "8.3") }, "8.4", Path.Combine(root, "composer.phar"), Path.Combine(root, "chome"), Path.Combine(root, "bin"), Path.Combine(root, "etc"), windows: false);
+    async Task<string> Run(string cwd, string prog, params string[] a) => (await ProcessRunner.RunAsync("sh", new[] { Path.Combine(shims, prog) }.Concat(a), cwd)).Output.Trim();
+    var inSite = await Run(sub, "php", "-v", "a b");
+    True(inSite.StartsWith("php8.3 ") && inSite.Contains("PHPRC=" + Path.Combine(root, "etc", "php", "8.3")) && inSite.Contains("SCAN=[]") && inSite.EndsWith("ARGS=-v a b"), inSite);
+    True((await Run(versioned, "php")).StartsWith("php8.2 "), "a .php-version wins");
+    True((await Run(other, "php")).StartsWith("php8.4 "), "default elsewhere");
+    var noPhp = await ProcessRunner.RunAsync("sh", new[] { Path.Combine(shims, "php") }, Path.Combine(root, "bin"));
+    True(noPhp.Ok);   // bin/ itself falls back to the default (8.4), which exists
+    File.WriteAllText(Path.Combine(other, ".php-version"), "7.4");
+    var missing = await ProcessRunner.RunAsync("sh", new[] { Path.Combine(shims, "php") }, other);
+    Eq(127, missing.ExitCode); True(missing.Output.Contains("PHP 7.4 is not installed"));
+    File.Delete(Path.Combine(other, ".php-version"));
+    var noComposer = await ProcessRunner.RunAsync("sh", new[] { Path.Combine(shims, "composer") }, other);
+    Eq(127, noComposer.ExitCode); True(noComposer.Output.Contains("Composer is not installed"));
+    File.WriteAllText(Path.Combine(root, "composer.phar"), "x");
+    var c = await Run(other, "composer", "install"); True(c.Contains("composer.phar") && c.EndsWith("install"), c);
+    True((File.GetUnixFileMode(Path.Combine(shims, "php")) & UnixFileMode.UserExecute) != 0);
+    Eq("'a'\\''b'", CliShims.ShQuote("a'b"));
+}).GetAwaiter().GetResult();
+CheckS("shell PATH block: added once, replaced not duplicated, removed exactly, other lines untouched", () =>
+{
+    var orig = "export A=1\nalias x=y";
+    var a = ShellProfile.Add(orig, "/h/rs/shims");
+    True(ShellProfile.Has(a) && a.StartsWith(orig + "\n") && a.Contains("export PATH='/h/rs/shims'\":$PATH\""));
+    var twice = ShellProfile.Add(a, "/h/other/shims");
+    Eq(1, twice.Split(ShellProfile.Begin).Length - 1); True(twice.Contains("/h/other/shims") && !twice.Contains("/h/rs/shims"));
+    Eq(orig + "\n", ShellProfile.Remove(a)); Eq("", ShellProfile.Remove(ShellProfile.Add("", "/x")));
+    Eq("unrelated", ShellProfile.Remove("unrelated"));
+    Eq(".profile,.bashrc", string.Join(",", ShellProfile.Files("/h", _ => false).Select(Path.GetFileName)));
+    Eq(".profile,.bashrc,.zshrc", string.Join(",", ShellProfile.Files("/h", _ => true).Select(Path.GetFileName)));
+    // the line really is valid sh and puts the folder first
+    if (!OperatingSystem.IsWindows())
+    {
+        var f = Path.Combine(tmpRoot, "profile-test.sh"); File.WriteAllText(f, ShellProfile.Add("", "/my dir/shims") + "echo \"$PATH\"\n");
+        var r = ProcessRunner.RunAsync("sh", new[] { f }, env: new Dictionary<string, string> { ["PATH"] = "/usr/bin:/bin" }).GetAwaiter().GetResult();
+        True(r.Output.Trim().StartsWith("/my dir/shims:/usr/bin"), r.Output);
+    }
+});
+CheckS("ports below 1024 and certificate trust: exact privileged commands, fixed scripts", () =>
+{
+    True(Platform.PortsNeedGrant(new[] { 80, 443 }, 1024)); True(!Platform.PortsNeedGrant(new[] { 80, 443 }, 80)); True(!Platform.PortsNeedGrant(new[] { 8080 }, 1024));
+    var g = Platform.PortsGrantCommand(80);
+    Eq("pkexec", g.Exe); Eq("sh|-c", g.Args[0] + "|" + g.Args[1]);
+    True(g.Args[2].Contains("sysctl -w net.ipv4.ip_unprivileged_port_start=80") && g.Args[2].Contains("/etc/sysctl.d/99-rhapsody-server.conf"));
+    foreach (var bad in new[] { 0, 1024, -5 }) { try { Platform.PortsGrantCommand(bad); throw new Exception("should refuse"); } catch (ArgumentOutOfRangeException) { } }
+    var d = CertManager.SystemTrustCommand(LinuxFamily.Debian, "/ca/rootCA.pem")!.Value;
+    True(d.Args[2].Contains("update-ca-certificates") && d.Args[^1] == "/ca/rootCA.pem" && !d.Args[2].Contains("/ca/rootCA.pem"), "path is an argument, not part of the script");
+    True(CertManager.SystemTrustCommand(LinuxFamily.Fedora, "/ca/rootCA.pem")!.Value.Args[2].Contains("update-ca-trust"));
+    Eq(null, CertManager.SystemTrustCommand(LinuxFamily.Unknown, "/x"));
+    Eq("libnss3-tools", string.Join(",", LinuxComponents.PackagesFor(LinuxFamily.Debian, "tools"))); Eq("nss-tools", string.Join(",", LinuxComponents.PackagesFor(LinuxFamily.Fedora, "tools")));
+});
+CheckS("Linux host command line: open is the default, serve/stop/status/install, rhapsody:// links open, unknown words are named", () =>
+{
+    Eq(HostCommand.Open, LinuxHost.Parse(Array.Empty<string>()).Command);
+    Eq(HostCommand.Serve, LinuxHost.Parse(new[] { "serve", "--no-open" }).Command); True(LinuxHost.Parse(new[] { "serve", "--no-open" }).NoOpen);
+    True(LinuxHost.Parse(new[] { "install", "--enable" }).Enable); Eq(HostCommand.Uninstall, LinuxHost.Parse(new[] { "uninstall" }).Command);
+    Eq(HostCommand.Stop, LinuxHost.Parse(new[] { "stop" }).Command); Eq(HostCommand.Status, LinuxHost.Parse(new[] { "status" }).Command);
+    Eq(HostCommand.Open, LinuxHost.Parse(new[] { "rhapsody://open" }).Command); Eq(null, LinuxHost.Parse(new[] { "rhapsody://open" }).Error);
+    Eq(HostCommand.Help, LinuxHost.Parse(new[] { "--help" }).Command);
+    Eq("Unknown option: bogus", LinuxHost.Parse(new[] { "bogus" }).Error);
+});
+CheckS("Linux host: one instance at a time; the address file is private and only trusted while the lock is held", () =>
+{
+    var paths = new ServerPaths(Path.Combine(tmpRoot, "hostlock")); paths.EnsureCreated();
+    Eq(null, LinuxHost.RunningUrl(paths));
+    var first = LinuxHost.InstanceLock.TryAcquire(LinuxHost.LockFile(paths));
+    True(first != null, "first gets the lock");
+    True(LinuxHost.InstanceLock.TryAcquire(LinuxHost.LockFile(paths)) == null, "second is refused");
+    LinuxHost.WriteRunning(paths, "http://localhost:7766/#t=abc", 4242);
+    Eq("http://localhost:7766/#t=abc", LinuxHost.RunningUrl(paths)); Eq(4242, LinuxHost.RunningPid(paths));
+    if (!OperatingSystem.IsWindows()) Eq(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(LinuxHost.UrlFile(paths)));
+    first!.Dispose();
+    // a left-over address file from a crashed run is ignored: nobody holds the lock
+    Eq(null, LinuxHost.RunningUrl(paths));
+    using (var again = LinuxHost.InstanceLock.TryAcquire(LinuxHost.LockFile(paths))) True(again != null, "free again after release");
+    LinuxHost.ClearRunning(paths); True(!File.Exists(LinuxHost.UrlFile(paths)) && !File.Exists(LinuxHost.PidFile(paths)));
+});
+CheckS("systemd unit and .desktop file: quoting, stop behaviour, URL handler; install writes and uninstall removes only ours", () =>
+{
+    Eq("\"/opt/my app/rs\"", LinuxHost.SystemdQuote("/opt/my app/rs")); Eq("\"/a%%b$$c\"", LinuxHost.SystemdQuote("/a%b$c"));
+    Eq("\"/a\\\"b\\$c%%\"", LinuxHost.DesktopQuote("/a\"b$c%"));
+    var unit = LinuxHost.UnitText("/opt/rs/rhapsody-server");
+    True(unit.Contains("ExecStart=\"/opt/rs/rhapsody-server\" serve --no-open") && unit.Contains("Restart=on-failure") && unit.Contains("TimeoutStopSec=60") && unit.Contains("WantedBy=default.target"));
+    var desk = LinuxHost.DesktopText("/opt/rs/rhapsody-server");
+    True(desk.Contains("Exec=\"/opt/rs/rhapsody-server\" open %u") && desk.Contains("Icon=rhapsody-server") && desk.Contains("x-scheme-handler/rhapsody") && desk.Contains("Terminal=false"));
+    var home = Path.Combine(tmpRoot, "xdg"); 
+    var dirs = XdgDirs.FromEnvironment(k => k == "HOME" ? home : null);
+    Eq(Path.Combine(home, ".config", "systemd", "user", "rhapsody-server.service"), dirs.UnitFile);
+    Eq(Path.Combine(home, ".local", "share", "applications", "rhapsody-server.desktop"), dirs.DesktopFile);
+    Eq(Path.Combine("/x", "systemd", "user", "rhapsody-server.service"), XdgDirs.FromEnvironment(k => k == "XDG_CONFIG_HOME" ? "/x" : home).UnitFile);
+    Eq(Path.Combine(home, ".config", "systemd", "user", "rhapsody-server.service"), XdgDirs.FromEnvironment(k => k == "XDG_CONFIG_HOME" ? "relative" : home).UnitFile);   // a relative XDG value is ignored
+    Directory.CreateDirectory(Path.GetDirectoryName(dirs.DesktopFile)!); File.WriteAllText(Path.Combine(Path.GetDirectoryName(dirs.DesktopFile)!, "other.desktop"), "keep");
+    Eq(3, LinuxHost.WriteInstallFiles(dirs, "/opt/rs/rhapsody-server", new byte[] { 1, 2, 3 }).Count);
+    Eq(2, LinuxHost.WriteInstallFiles(new XdgDirs(Path.Combine(tmpRoot, "xdg2", "c"), Path.Combine(tmpRoot, "xdg2", "d")), "/x", null).Count);   // no icon, no icon file
+    Eq(3, LinuxHost.RemoveInstallFiles(dirs).Count);
+    True(File.Exists(Path.Combine(Path.GetDirectoryName(dirs.DesktopFile)!, "other.desktop")), "someone else's launcher is untouched");
+    Eq(0, LinuxHost.RemoveInstallFiles(dirs).Count);
+});
+CheckS("Linux folder picker: zenity first, then kdialog, nothing otherwise; the start folder is passed only if it exists", () =>
+{
+    var tmp = Path.Combine(tmpRoot, "pick"); Directory.CreateDirectory(tmp);
+    var z = LinuxFolderPicker.Command(n => n is "zenity" or "kdialog", tmp)!.Value;
+    Eq("zenity", z.Exe); True(z.Args.Contains("--directory") && z.Args.Contains("--filename=" + tmp + "/"));
+    True(!LinuxFolderPicker.Command(n => n == "zenity", Path.Combine(tmp, "nope"))!.Value.Args.Any(a => a.StartsWith("--filename")));
+    var k = LinuxFolderPicker.Command(n => n == "kdialog", tmp)!.Value; Eq("kdialog", k.Exe); Eq(tmp + "/", k.Args[1]);
+    Eq(null, LinuxFolderPicker.Command(_ => false, null));
+});
+Platform.Pretend = true;
 Console.WriteLine("Config generation");
 var settings = new Settings();
 var sites = new List<SiteSpec>
@@ -407,6 +849,291 @@ await Check("set active / uninstall guards protect the default, in-use and activ
     try { await stack.SetActiveAsync("php", "7.4"); throw new Exception("not installed"); } catch (InvalidOperationException) { }
     await stack.EnsureActiveAsync("mariadb");
     try { await stack.UninstallVersionAsync("mariadb", "11.8"); throw new Exception("active"); } catch (InvalidOperationException) { }
+});
+
+// ===================================================================== project manifest + terminal shims
+Console.WriteLine("Project manifest (rhapsody-server.json)");
+CheckS("parses comments, trailing commas and any key casing; keeps unknown keys when rewritten", () =>
+{
+    var m = ProjectManifest.Parse("""
+    { // the stack this project needs
+      "Version": 1, "PHP": "8.4", "publicDir": "public", "https": false,
+      "extensions": ["intl","gd",], "db": {"engine":"mariadb","version":"11.4","charset":"utf8mb4"},
+      "web": {"server":"Nginx"}, "team": {"owner":"andrew"}
+    }
+    """);
+    Eq("8.4", m.Php); Eq("public", m.PublicDir); Eq(false, m.Https ?? true); Eq(2, m.Extensions!.Count);
+    Eq("11.4", m.Db!.Version);
+    var back = ProjectManifest.Parse(m.ToJson());
+    True(back.Extra!.ContainsKey("team"), "unknown top-level key kept");
+    True(back.Db!.Extra!.ContainsKey("charset"), "unknown nested key kept");
+    True(m.Problems().Count == 0, string.Join("; ", m.Problems()));
+});
+CheckS("unusable manifests say why", () =>
+{
+    try { ProjectManifest.Parse("{ not json"); throw new Exception("should throw"); } catch (ArgumentException ex) { True(ex.Message.Contains("valid JSON")); }
+    try { ProjectManifest.Parse("{\"version\": 99}"); throw new Exception("should throw"); } catch (ArgumentException ex) { True(ex.Message.Contains("Update Rhapsody Server")); }
+    var bad = ProjectManifest.Parse("{\"php\":\"5.6\",\"publicDir\":\"../x\",\"web\":{\"server\":\"iis\"}}");
+    Eq(3, bad.Problems().Count);
+});
+await Check("adding a folder uses its manifest, reports differences, and the site's later hand edits are not undone", async () =>
+{
+    var paths = new ServerPaths(Path.Combine(tmpRoot, "manifest")); paths.EnsureCreated();
+    using var stack = new Stack(paths, new Installer(paths, new HttpClient(new ThrowingHandler()), BundleSource.Locate(bundleDir)));
+    await stack.EnsureActiveAsync("mariadb"); await stack.EnsurePhpAsync("8.5");
+    var proj = Path.Combine(tmpRoot, "manifest-proj"); Directory.CreateDirectory(Path.Combine(proj, "web"));
+    File.WriteAllText(Path.Combine(proj, ProjectManifest.FileName),
+        "{\"php\":\"8.5\",\"publicDir\":\"web\",\"https\":false,\"db\":{\"engine\":\"mariadb\",\"version\":\"10.6\"},\"web\":{\"server\":\"apache\"},\"extensions\":[\"nosuchext\"]}");
+
+    var notes = new List<string>();
+    var site = new Site { Name = "demo", Root = proj, PublicDir = "", Php = "8.5", Https = true };
+    var fieldNotes = stack.ApplyManifestFields(ProjectManifest.Load(proj)!, site);
+    notes.AddRange(fieldNotes);
+    notes.AddRange(await stack.ApplyManifestExtensionsAsync(ProjectManifest.Load(proj)!, "8.5", null, default));
+    Eq("web", site.PublicDir); Eq(false, site.Https);
+    True(notes.Any(n => n.Contains("10.6") && n.Contains("11.8")), "database mismatch named both versions");
+    True(notes.Any(n => n.Contains("apache") && n.Contains("nginx")), "web server mismatch reported");
+    True(notes.Any(n => n.Contains("nosuchext")), "missing extension reported, not thrown");
+
+    // broken file: a clear error, never silently ignored
+    var broken = Path.Combine(tmpRoot, "manifest-broken"); Directory.CreateDirectory(broken);
+    File.WriteAllText(Path.Combine(broken, ProjectManifest.FileName), "{\"php\":\"4.0\"}");
+    try { stack.ApplyManifestFields(ProjectManifest.Load(broken)!, new Site { Name = "b", Root = broken }); throw new Exception("should throw"); }
+    catch (ArgumentException ex) { True(ex.Message.Contains("4.0")); }
+});
+await Check("Save config writes what this machine runs, keeps hand-added keys, and the shims follow the site", async () =>
+{
+    var paths = new ServerPaths(Path.Combine(tmpRoot, "manifest2")); paths.EnsureCreated();
+    using var stack = new Stack(paths, new Installer(paths, new HttpClient(new ThrowingHandler()), BundleSource.Locate(bundleDir)));
+    await stack.EnsureActiveAsync("mariadb"); await stack.EnsurePhpAsync("8.5");
+    var proj = Path.Combine(tmpRoot, "manifest2-proj"); Directory.CreateDirectory(proj);
+    File.WriteAllText(Path.Combine(proj, ProjectManifest.FileName), "{\"team\":{\"owner\":\"andrew\"}}");
+    stack.Settings.Sites.Add(new Site { Name = "demo", Root = proj, Php = "8.5", PublicDir = "", Https = true });
+    stack.Save();
+    var written = stack.WriteManifest("demo");
+    Eq(Path.Combine(proj, ProjectManifest.FileName), written);
+    var m = ProjectManifest.Load(proj)!;
+    Eq("8.5", m.Php); Eq("11.8", m.Db!.Version); Eq("mariadb", m.Db.Engine); Eq("nginx", m.Web!.Server);
+    True(m.Extra!.ContainsKey("team"), "hand-added key survived");
+    True(m.Extensions!.Count > 0 && !m.Extensions.Contains("openssl"), "extensions listed, essentials left out");
+    // shims: map + default + both scripts exist and know this site
+    True(File.ReadAllText(Path.Combine(stack.ShimsDir, "sites.map")).Contains(CliShims.Norm(proj) + "|8.5"));
+    Eq("8.5", File.ReadAllText(Path.Combine(stack.ShimsDir, "default.php")).Trim());
+    True(File.Exists(Path.Combine(stack.ShimsDir, "php.cmd")) && File.Exists(Path.Combine(stack.ShimsDir, "composer.cmd")));
+    try { stack.WriteManifest("nope"); throw new Exception("should throw"); } catch (ArgumentException) { }
+});
+
+Console.WriteLine("Terminal shims");
+CheckS("the folder you are in decides the PHP: .php-version first, then the site, then the default", () =>
+{
+    var sites = new List<CliShims.Site> { new(@"C:\Sites\shop", "8.1"), new(@"C:\Sites\blog", "8.4") };
+    string R(string dir, Dictionary<string, string>? files = null) =>
+        CliShims.ResolveBranch(dir, sites, "8.5", d => files != null && files.TryGetValue(d, out var v) ? v : null);
+    Eq("8.1", R(@"C:\Sites\shop"));
+    Eq("8.1", R(@"C:\Sites\shop\app\Http\Controllers"));   // deep inside a site
+    Eq("8.4", R(@"c:\sites\BLOG\"));                          // case and trailing slash ignored
+    Eq("8.5", R(@"C:\Other"));                                   // not a site: default
+    Eq("8.5", R(@"C:\"));                                        // drive root terminates
+    Eq("7.4", R(@"C:\Sites\shop\legacy", new() { [@"C:\Sites\shop\legacy"] = "7.4\r\n" }));   // .php-version beats the site
+});
+CheckS("the .cmd files carry the lookup, use CRLF and keep ! in arguments safe", () =>
+{
+    var dir = Path.Combine(tmpRoot, "shimfiles");
+    new CliShims(dir).Write(new[] { new CliShims.Site(@"C:\Sites\shop", "8.1") }, "8.5", @"C:\rs\bin\composer\stable\composer.phar", @"C:\rs\data\composer", @"C:\rs\bin", @"C:\rs\etc");
+    var php = File.ReadAllText(Path.Combine(dir, "php.cmd")); var comp = File.ReadAllText(Path.Combine(dir, "composer.cmd"));
+    True(php.Contains(".php-version") && php.Contains("sites.map") && php.Contains("PHPRC"));
+    True(php.Contains("DisableDelayedExpansion") && comp.Contains("DisableDelayedExpansion"), "! in arguments must survive");
+    True(comp.Contains("COMPOSER_HOME") && comp.Contains("%RS_composer%"));
+    True(!php.Replace("\r\n", "").Contains('\n'), "CRLF only");
+    var stamp = File.GetLastWriteTimeUtc(Path.Combine(dir, "php.cmd"));
+    Thread.Sleep(20);
+    new CliShims(dir).Write(new[] { new CliShims.Site(@"C:\Sites\shop", "8.1") }, "8.5", @"C:\rs\bin\composer\stable\composer.phar", @"C:\rs\data\composer", @"C:\rs\bin", @"C:\rs\etc");
+    Eq(stamp, File.GetLastWriteTimeUtc(Path.Combine(dir, "php.cmd")));   // unchanged files aren't rewritten
+});
+CheckS("PATH editing puts the shim folder first, never twice, and removes only itself", () =>
+{
+    var path = @"C:\Windows;C:\Tools\php8\;C:\Git\cmd";
+    var shims = @"C:\rs\shims";
+    var on = PathList.Prepend(path, shims);
+    Eq(@"C:\rs\shims;C:\Windows;C:\Tools\php8\;C:\Git\cmd", on);
+    Eq(on, PathList.Prepend(on, shims + @"\"));          // trailing slash variant is the same entry
+    True(PathList.Contains(on, shims.ToUpperInvariant()));
+    Eq(path, PathList.Remove(on, shims));
+    Eq(path, PathList.Remove(path, shims));
+});
+
+// ===================================================================== per-site database versions
+Console.WriteLine("Per-site database versions");
+CheckS("series names are checked everywhere they could end up in a path", () =>
+{
+    foreach (var ok in new[] { "10.6", "11.8", "11.4.2", "5" }) True(Stack.SeriesRx.IsMatch(ok), ok);
+    foreach (var bad in new[] { "", "10.6/..", @"..\x", "10.6;calc", "latest", "1.2.3.4", "10.", " 10.6" }) True(!Stack.SeriesRx.IsMatch(bad), "[" + bad + "]");
+    True(Stack.IsExtraDbId("mariadb-10.6") && !Stack.IsExtraDbId("mariadb") && !Stack.IsExtraDbId("mariadb-../x") && !Stack.IsExtraDbId("redis"));
+    Eq("10.6", Stack.ExtraDbSeries(Stack.ExtraDbId("10.6")));
+});
+CheckS("phpMyAdmin lists every server; with only the default its config has no extras", () =>
+{
+    var one = ConfigWriter.PhpMyAdminConfig("sec", @"C:\t", 3316);
+    True(one.Contains("['port'] = 3316") && !one.Contains("verbose") && !one.Contains("Servers'][2]"));
+    var many = ConfigWriter.PhpMyAdminConfig("sec", @"C:\t", 3316, new[] { ("MariaDB 10.6", 3317), ("MariaDB 10.4", 3327) }, "MariaDB 11.8 (default)");
+    True(many.Contains("Servers'][1]['verbose'] = 'MariaDB 11.8 (default)'") && many.Contains("Servers'][1]['port'] = 3316"));
+    True(many.Contains("Servers'][2]['port'] = 3317") && many.Contains("Servers'][3]['verbose'] = 'MariaDB 10.4'"));
+});
+CheckS(".env DB_PORT is the only thing touched, and only when it is a plain number", () =>
+{
+    var dir = Path.Combine(tmpRoot, "envport"); Directory.CreateDirectory(dir);
+    var env = Path.Combine(dir, ".env");
+    File.WriteAllText(env, "APP_URL=https://a.test\r\nDB_HOST=127.0.0.1\r\nDB_PORT=3306\r\nDB_NAME=a\r\n");
+    True(Stack.SetEnvDbPort(dir, 3307));
+    Eq("APP_URL=https://a.test\r\nDB_HOST=127.0.0.1\r\nDB_PORT=3307\r\nDB_NAME=a\r\n", File.ReadAllText(env));   // CRLF and neighbours intact
+    File.WriteAllText(env, "DB_PORT=\"3306\"  \nOTHER_DB_PORT=1\n");
+    True(Stack.SetEnvDbPort(dir, 3308)); Eq("DB_PORT=\"3308\"  \nOTHER_DB_PORT=1\n", File.ReadAllText(env));
+    File.WriteAllText(env, "DB_PORT=${PORT}\n"); True(!Stack.SetEnvDbPort(dir, 3309)); Eq("DB_PORT=${PORT}\n", File.ReadAllText(env));
+    File.WriteAllText(env, "APP=1\n"); True(!Stack.SetEnvDbPort(dir, 3309)); Eq("APP=1\n", File.ReadAllText(env));
+    True(!Stack.SetEnvDbPort(Path.Combine(tmpRoot, "no-env-here"), 3309));
+});
+await Check("sharing a site: gets a stable port, shows up in the site specs, survives a restart, is dropped with the site; password file follows the setting", async () =>
+{
+    var paths = new ServerPaths(Path.Combine(tmpRoot, "share")); paths.EnsureCreated();
+    using var stack = new Stack(paths, new Installer(paths, new HttpClient(new ThrowingHandler()), BundleSource.Locate(bundleDir)));
+    var proj = Path.Combine(tmpRoot, "share-proj"); Directory.CreateDirectory(proj);
+    var scratch = Path.Combine(tmpRoot, "share-cwd"); Directory.CreateDirectory(Path.Combine(scratch, "drivers", "etc"));
+    File.WriteAllText(Path.Combine(scratch, "drivers", "etc", "hosts"), "");   // the hosts file the stack syncs, kept out of the real one
+    var cwd = Environment.CurrentDirectory;
+    Environment.CurrentDirectory = scratch;
+    try
+    {
+    stack.Settings.Sites.Add(new Site { Name = "one", Root = proj, Php = "8.5" });
+    stack.Settings.Sites.Add(new Site { Name = "two", Root = proj, Php = "8.5" });
+    True(stack.BuildSiteSpecs().All(x => x.SharePort == 0), "nothing is shared until asked");
+    var notes = await stack.SetSiteSharedAsync("two", true);
+    var port = stack.Settings.SharePorts["two"];
+    True(port >= stack.Settings.SharePortStart && port < stack.Settings.SharePortStart + LanShare.PortCount, $"port {port}");
+    Eq(port, stack.BuildSiteSpecs().Single(x => x.Domain == stack.Domain("two")).SharePort);
+    Eq(0, stack.BuildSiteSpecs().Single(x => x.Domain == stack.Domain("one")).SharePort);
+    True(stack.IsShared("two") && !stack.IsShared("one"));
+    await stack.SetSiteSharedAsync("one", true);
+    True(stack.Settings.SharePorts["one"] != port, "each site its own port");
+    await stack.SetSiteSharedAsync("two", false);
+    True(!stack.IsShared("two") && stack.BuildSiteSpecs().Single(x => x.Domain == stack.Domain("two")).SharePort == 0);
+    await stack.SetSiteSharedAsync("two", true);
+    Eq(port, stack.Settings.SharePorts["two"]);   // the same port again: a saved link or QR code keeps working
+    var reload = new Stack(paths, new Installer(paths, new HttpClient(new ThrowingHandler())));
+    True(reload.IsShared("two") && reload.IsShared("one"));
+    await stack.SetSharePasswordAsync(true);
+    True(stack.Settings.SharePasswordOn && stack.Settings.SharePassword.Length == 8);
+    var pw = stack.Settings.SharePassword;
+    await stack.SetSharePasswordAsync(false); await stack.SetSharePasswordAsync(true);
+    Eq(pw, stack.Settings.SharePassword);   // not changed every time it's switched
+    await stack.RemoveSiteAsync("two");
+    True(!stack.IsShared("two"));
+    var threw = false; try { await stack.SetSiteSharedAsync("nope", true); } catch (ArgumentException) { threw = true; }
+    True(threw, "an unknown site is refused");
+    }
+    finally { Environment.CurrentDirectory = cwd; }
+});
+await Check("extra servers: their own port, data folder, log and config; the default is untouched; profiling moves the port", async () =>
+{
+    var paths = new ServerPaths(Path.Combine(tmpRoot, "dbx")); paths.EnsureCreated();
+    using var stack = new Stack(paths, new Installer(paths, new HttpClient(new ThrowingHandler()), BundleSource.Locate(bundleDir)));
+    await stack.EnsureActiveAsync("mariadb");
+    var fakeDir = Path.Combine(paths.Bin, "mariadb", "10.6", "bin"); Directory.CreateDirectory(fakeDir);
+    File.WriteAllText(Path.Combine(fakeDir, "mariadbd.exe"), "x");
+    var proj = Path.Combine(tmpRoot, "dbx-proj"); Directory.CreateDirectory(proj);
+    stack.Settings.Sites.Add(new Site { Name = "old", Root = proj, Php = "8.5", Db = "10.6" });
+    stack.Settings.Sites.Add(new Site { Name = "new", Root = proj, Php = "8.5" });
+    stack.Settings.Sites.Add(new Site { Name = "pinned", Root = proj, Php = "8.5", Db = "11.8" });   // same as the default: no extra server
+
+    Eq("11.8", stack.DefaultDbSeries);
+    Eq("10.6", string.Join(",", stack.ExtraDbSeriesInUse));
+    Eq("10.6", stack.SiteDbSeries(stack.Settings.Sites[0])); Eq("11.8", stack.SiteDbSeries(stack.Settings.Sites[1]));
+    Eq(3306, stack.DbPublicPort("11.8"));
+    var port = stack.DbPublicPort("10.6");
+    True(port > 3306 && port != stack.Settings.MariaDbInternalPort, $"extra port {port}");
+    Eq(port, stack.DbPublicPort("10.6"));                                   // stable
+    Eq(port, new Stack(paths, new Installer(paths, new HttpClient(new ThrowingHandler()))).DbPublicPort("10.6"));   // and remembered across restarts
+    stack.Settings.Sites.Add(new Site { Name = "older", Root = proj, Php = "8.5", Db = "10.4" });
+    var p2 = stack.DbPublicPort("10.4");
+    True(p2 != port && p2 != port + 10 && p2 + 10 != port, "ports don't collide, public or internal");
+
+    var spec = stack.SpecFor("mariadb-10.6");
+    Eq("MariaDB 10.6", spec.Name); Eq(port, spec.ReadyPort);
+    True(spec.Args.Any(a => a.EndsWith(Path.Combine("etc", "mariadb", "10.6", "my.ini"))), "own config");
+    True(spec.LogFile.EndsWith("mariadb-10.6.log"));
+    Eq(3306, stack.SpecFor("mariadb").ReadyPort);
+
+    stack.Settings.ProfilingEnabled = true;                                  // a recording proxy takes the public port
+    Eq(port + 10, stack.DbBackendPortFor("10.6")); Eq(port + 10, stack.SpecFor("mariadb-10.6").ReadyPort);
+    Eq(3316, stack.DbBackendPortFor("11.8"));
+});
+await Check("moving a site: validates, installs first, updates .env, refuses a version in use on uninstall", async () =>
+{
+    var paths = new ServerPaths(Path.Combine(tmpRoot, "dbsw")); paths.EnsureCreated();
+    using var stack = new Stack(paths, new Installer(paths, new HttpClient(new ThrowingHandler()), BundleSource.Locate(bundleDir)));
+    await stack.EnsureActiveAsync("mariadb"); await stack.EnsurePhpAsync("8.5");
+    Directory.CreateDirectory(Path.Combine(paths.Bin, "mariadb", "10.6", "bin")); File.WriteAllText(Path.Combine(paths.Bin, "mariadb", "10.6", "bin", "mariadbd.exe"), "x");
+    var proj = Path.Combine(tmpRoot, "dbsw-proj"); Directory.CreateDirectory(proj);
+    File.WriteAllText(Path.Combine(proj, ".env"), "DB_PORT=3306\n");
+    stack.Settings.Sites.Add(new Site { Name = "demo", Root = proj, Php = "8.5" });
+
+    var cwd = Environment.CurrentDirectory;                                  // HostsFile writes a relative path off Windows: keep it in a scratch folder
+    var scratch = Path.Combine(tmpRoot, "dbsw-cwd"); Directory.CreateDirectory(Path.Combine(scratch, "drivers", "etc"));
+    File.WriteAllText(Path.Combine(scratch, "drivers", "etc", "hosts"), "");
+    Environment.CurrentDirectory = scratch;
+    try
+    {
+        try { await stack.SetSiteDbAsync("demo", "10.6/../x", false); throw new Exception("should throw"); } catch (ArgumentException) { }
+        try { await stack.SetSiteDbAsync("nope", "10.6", false); throw new Exception("should throw"); } catch (ArgumentException) { }
+        try { await stack.SetSiteDbAsync("demo", "9.9", false); throw new Exception("not installable offline"); } catch (HttpRequestException) { }
+        Eq("", stack.Settings.Sites[0].Db);                                  // a failed move changes nothing
+
+        var notes = await stack.SetSiteDbAsync("demo", "10.6", false);
+        Eq("10.6", stack.Settings.Sites[0].Db);
+        var port = stack.DbPublicPort("10.6");
+        True(notes.Any(n => n.Contains("10.6") && n.Contains(port.ToString())), string.Join(" | ", notes));
+        True(File.ReadAllText(Path.Combine(proj, ".env")).Contains($"DB_PORT={port}"));
+        try { await stack.UninstallVersionAsync("mariadb", "10.6"); throw new Exception("should be protected"); } catch (InvalidOperationException ex) { True(ex.Message.Contains("used by a site")); }
+
+        await stack.SetSiteDbAsync("demo", "", false);                       // back to following the default
+        Eq("", stack.Settings.Sites[0].Db);
+        True(File.ReadAllText(Path.Combine(proj, ".env")).Contains("DB_PORT=3306"));
+        await stack.UninstallVersionAsync("mariadb", "10.6");
+    }
+    finally { Environment.CurrentDirectory = cwd; }
+});
+await Check("a manifest's database version that can't be had falls back to the default and says so; one that is installed is used", async () =>
+{
+    var paths = new ServerPaths(Path.Combine(tmpRoot, "dbman")); paths.EnsureCreated();
+    using var stack = new Stack(paths, new Installer(paths, new HttpClient(new ThrowingHandler()), BundleSource.Locate(bundleDir)));
+    await stack.EnsureActiveAsync("mariadb"); await stack.EnsurePhpAsync("8.5");
+    Directory.CreateDirectory(Path.Combine(paths.Bin, "mariadb", "10.6", "bin")); File.WriteAllText(Path.Combine(paths.Bin, "mariadb", "10.6", "bin", "mariadbd.exe"), "x");
+    var cwd = Environment.CurrentDirectory;
+    var scratch = Path.Combine(tmpRoot, "dbman-cwd"); Directory.CreateDirectory(Path.Combine(scratch, "drivers", "etc"));
+    File.WriteAllText(Path.Combine(scratch, "drivers", "etc", "hosts"), "");
+    Environment.CurrentDirectory = scratch;
+    try
+    {
+        var a = Path.Combine(tmpRoot, "dbman-a"); Directory.CreateDirectory(a);
+        File.WriteAllText(Path.Combine(a, ProjectManifest.FileName), "{\"php\":\"8.5\",\"db\":{\"engine\":\"mariadb\",\"version\":\"9.9\"}}");
+        var msgs = new List<string>();
+        var sa = await stack.AddSiteAsync(new Site { Name = "a", Root = a, Php = "8.5" }, new Progress<string>(msgs.Add), default, useManifest: true);
+        await Task.Delay(50);
+        Eq("", sa.Db);
+        True(msgs.Any(m => m.Contains("9.9") && m.Contains("default")), string.Join(" | ", msgs));
+
+        var b = Path.Combine(tmpRoot, "dbman-b"); Directory.CreateDirectory(b);
+        File.WriteAllText(Path.Combine(b, ProjectManifest.FileName), "{\"php\":\"8.5\",\"db\":{\"version\":\"10.6\"}}");
+        var sb = await stack.AddSiteAsync(new Site { Name = "b", Root = b, Php = "8.5" }, null, default, useManifest: true);
+        Eq("10.6", sb.Db);
+        Eq("10.6", stack.BuildManifest(sb).Db!.Version);                    // and saving the config writes what the site really runs
+        Eq("11.8", stack.BuildManifest(sa).Db!.Version);
+
+        var bad = Path.Combine(tmpRoot, "dbman-c"); Directory.CreateDirectory(bad);
+        File.WriteAllText(Path.Combine(bad, ProjectManifest.FileName), "{\"db\":{\"version\":\"../evil\"}}");
+        try { await stack.AddSiteAsync(new Site { Name = "c", Root = bad, Php = "8.5" }, null, default, useManifest: true); throw new Exception("should throw"); }
+        catch (ArgumentException ex) { True(ex.Message.Contains("11.4") || ex.Message.Contains("db.version")); }
+    }
+    finally { Environment.CurrentDirectory = cwd; }
 });
 
 // ========================================================================== ports / supervisor
@@ -1201,6 +1928,158 @@ await Check("auth: missing/wrong token is 401, right token works", async () =>
     Eq(HttpStatusCode.Unauthorized, (await Call(wrong)).Item1);
     var (code, body) = await Call(Req(HttpMethod.Get, "/api/state"));
     Eq(HttpStatusCode.OK, code); True(body.GetProperty("state").GetProperty("services").GetArrayLength() >= 4);
+});
+await Check("a site's database version can be changed over the API; a bad request is refused", async () =>
+{
+    var (code, _) = await Call(Req(HttpMethod.Put, "/api/sites/iwf/db", new { series = "10.6", copyData = false }));
+    Eq(HttpStatusCode.OK, code);
+    for (var i = 0; i < 50; i++) { var (_, st0) = await Call(Req(HttpMethod.Get, "/api/state")); if (!st0.GetProperty("op").GetProperty("running").GetBoolean()) break; await Task.Delay(40); }
+    var (_, st) = await Call(Req(HttpMethod.Get, "/api/state"));
+    var site = st.GetProperty("state").GetProperty("sites").EnumerateArray().First(x => x.GetProperty("name").GetString() == "iwf");
+    Eq("10.6", site.GetProperty("db").GetString()); Eq(3307, site.GetProperty("dbPort").GetInt32());
+    Eq("11.8", st.GetProperty("state").GetProperty("settings").GetProperty("defaultDb").GetString());
+    var (noTok, _) = await Call(Req(HttpMethod.Put, "/api/sites/iwf/db", new { series = "" }, token: false));
+    Eq(HttpStatusCode.Unauthorized, noTok);
+});
+CheckS("per-site web server: the front proxies a pinned site to the back server; the back is plain HTTP and learns HTTPS from the header", () =>
+{
+    var mixed = new List<SiteSpec>
+    {
+        new("shop.test", "C:\\Sites\\shop", null, "8.4", true, "C:\\c\\shop.pem", "C:\\c\\shop-key.pem"),
+        new("blog.test", "C:\\Sites\\blog", null, "8.3", true, "C:\\c\\blog.pem", "C:\\c\\blog-key.pem", 8081),
+    };
+    var st = new Settings { WebBackPort = 8081 };
+    var front = ConfigWriter.Nginx(st, mixed, "C:\\o\\nginx", "C:\\o\\etc\\nginx", "C:\\o\\etc\\nginx\\fastcgi_params");
+    True(front.Contains("proxy_pass http://127.0.0.1:8081;") && front.Contains("proxy_set_header X-Forwarded-Proto $scheme;"), "check 1");
+    True(front.Contains("upstream php_8_4") && !front.Contains("upstream php_8_3"), "the pinned site's PHP isn't wired into the front");
+    True(front.Contains("listen 127.0.0.1:443 ssl;"), "check 2");
+
+    var back = ConfigWriter.Nginx(st, mixed.Where(x => x.BackPort > 0).ToList(), "C:\\o\\nginx", "C:\\o\\etc\\nginx", "C:\\o\\etc\\nginx\\fastcgi_params", true, "C:\\o\\etc\\default-site", false, 8081);
+    True(back.Contains("listen 127.0.0.1:8081;") && !back.Contains("ssl") && !back.Contains(":443") && !back.Contains("profile.tsv") && !back.Contains("default_server"), "check 3");
+    True(back.Contains("$http_x_forwarded_proto $rs_https") && back.Contains("fastcgi_pass php_8_3;"), "check 4");
+    True(ConfigWriter.FastCgiParamsBack.Contains("$rs_https if_not_empty") && !ConfigWriter.FastCgiParamsBack.Contains("$https if_not_empty"), "check 5");
+
+    var afront = ConfigWriter.Apache(st, mixed, "C:\\o\\apache", "C:\\o\\etc\\apache", false, new[] { "rewrite" });
+    True(afront.Contains("Listen 127.0.0.1:443") && afront.Contains("ProxyPass \"/\" \"http://127.0.0.1:8081/\""), "check 6");
+    True(afront.Contains("RequestHeader set X-Forwarded-Proto \"https\"") && afront.Contains("RequestHeader set X-Forwarded-Proto \"http\""), "check 7");
+    True(afront.Contains("mod_headers.so"), "headers module is loaded even though the module list left it out");
+    var aback = ConfigWriter.Apache(st, mixed.Where(x => x.BackPort > 0).ToList(), "C:\\o\\apache", "C:\\o\\etc\\apache", true, new[] { "rewrite" }, "C:\\o\\etc\\default-site", false, 8081);
+    True(aback.Contains("Listen 127.0.0.1:8081") && !aback.Contains(":443") && !aback.Contains("Listen 127.0.0.1:80\n") && !aback.Contains("CustomLog"), "check 8");
+    True(aback.Contains("SetEnvIf X-Forwarded-Proto \"https\" HTTPS=on") && aback.Contains("mod_setenvif.so") && !aback.Contains("SSLEngine on"), "check 9");
+    True(aback.Contains("fcgi://127.0.0.1:98"), "check 10");
+
+    var plain = ConfigWriter.Apache(st, sites, "C:\\o\\apache", "C:\\o\\etc\\apache", false, new[] { "rewrite" });
+    True(!plain.Contains("RequestHeader") && !plain.Contains("mod_headers.so"), "a single-server setup is unchanged");
+});
+await Check("pinning a site: validation, same-as-default means follow, the back server is the other one, ports and specs", async () =>
+{
+    var paths = new ServerPaths(Path.Combine(tmpRoot, "websw")); paths.EnsureCreated();
+    using var stack = new Stack(paths, new Installer(paths, new HttpClient(new ThrowingHandler()), BundleSource.Locate(bundleDir)));
+    foreach (var (id, exe) in new[] { ("apache", "httpd.exe"), ("nginx", "nginx.exe") })   // stand-in installs, so the specs can be built
+    {
+        var d = Path.Combine(paths.Bin, id, "1.0", Path.GetDirectoryName(Catalog.Shapes[id].Exe) ?? ""); Directory.CreateDirectory(d);
+        File.WriteAllText(Path.Combine(paths.Bin, id, "1.0", Catalog.Shapes[id].Exe), "x");
+    }
+    var proj = Path.Combine(tmpRoot, "websw-proj"); Directory.CreateDirectory(proj);
+    stack.Settings.Sites.Add(new Site { Name = "demo", Root = proj, Php = "8.5" });
+    Eq("nginx", stack.WebServerId); Eq(null, stack.BackServerId); Eq("nginx", stack.ServerOf(stack.Settings.Sites[0]));
+    try { stack.ValidateSite(new Site { Name = "demo", Root = proj, Php = "8.5", Server = "iis" }); throw new Exception("should throw"); } catch (ArgumentException) { }
+    try { await stack.SetSiteServerAsync("demo", "caddy"); throw new Exception("should throw"); } catch (ArgumentException) { }
+    try { await stack.SetSiteServerAsync("nope", "apache"); throw new Exception("should throw"); } catch (ArgumentException) { }
+
+    stack.Settings.Sites[0].Server = "apache";
+    Eq("apache", stack.ServerOf(stack.Settings.Sites[0])); Eq("apache", stack.BackServerId);
+    True(stack.IsBackServer("apache") && !stack.IsBackServer("nginx"));
+    Eq(stack.Settings.WebBackPort, stack.SpecFor("apache").ReadyPort); Eq(80, stack.SpecFor("nginx").ReadyPort);
+    var spec = stack.BuildSiteSpecs().First(x => x.Domain == "demo.test");
+    Eq(stack.Settings.WebBackPort, spec.BackPort);
+    True(stack.BuildSiteSpecs().Where(x => x.Domain != "demo.test").All(x => x.BackPort == 0), "phpMyAdmin and mail stay on the front server");
+
+    stack.Settings.WebServer = WebServerKind.Apache;                         // now Apache is the default: the pin is the front, nothing runs behind
+    Eq(null, stack.BackServerId); Eq(0, stack.BuildSiteSpecs().First(x => x.Domain == "demo.test").BackPort);
+    stack.Settings.Sites[0].Server = "nginx"; Eq("nginx", stack.BackServerId);
+});
+await Check("a manifest's web server is pinned on the site, and the file records the site's server and Apache modules", async () =>
+{
+    var paths = new ServerPaths(Path.Combine(tmpRoot, "webman")); paths.EnsureCreated();
+    using var stack = new Stack(paths, new Installer(paths, new HttpClient(new ThrowingHandler()), BundleSource.Locate(bundleDir)));
+    var site = new Site { Name = "demo", Root = tmpRoot, Php = "8.5" };
+    var notes = stack.ApplyManifestFields(ProjectManifest.Parse("{\"web\":{\"server\":\"Apache\",\"modules\":[\"rewrite\",\"expires\"]}}"), site);
+    Eq("apache", site.Server);
+    True(notes.Any(n => n.Contains("apache") && n.Contains("nginx")), string.Join(" | ", notes));
+    True(ProjectManifest.Parse("{\"web\":{\"modules\":[\"../x\"]}}").Problems().Count == 1);
+    stack.Settings.Sites.Add(site);
+    var m = stack.BuildManifest(site);
+    Eq("apache", m.Web!.Server);
+    True(m.Web.Modules is { Count: > 0 } && m.Web.Modules.Contains("rewrite"));
+    site.Server = ""; Eq("nginx", stack.BuildManifest(site).Web!.Server);
+});
+await Check("a site's web server can be changed over the API", async () =>
+{
+    var (code, _) = await Call(Req(HttpMethod.Put, "/api/sites/iwf/web", new { server = "apache" }));
+    Eq(HttpStatusCode.OK, code);
+    for (var i = 0; i < 50; i++) { var (_, st0) = await Call(Req(HttpMethod.Get, "/api/state")); if (!st0.GetProperty("op").GetProperty("running").GetBoolean()) break; await Task.Delay(40); }
+    var (_, st) = await Call(Req(HttpMethod.Get, "/api/state"));
+    var site = st.GetProperty("state").GetProperty("sites").EnumerateArray().First(x => x.GetProperty("name").GetString() == "iwf");
+    Eq("apache", site.GetProperty("server").GetString()); Eq("apache", site.GetProperty("webServer").GetString());
+    var (noTok, _) = await Call(Req(HttpMethod.Put, "/api/sites/iwf/web", new { server = "" }, token: false));
+    Eq(HttpStatusCode.Unauthorized, noTok);
+});
+CheckS("worker commands: only php, quotes group words, no shell, sensible limits", () =>
+{
+    Eq("rhapsody|queue:work|--tries=3", string.Join("|", Stack.ParseWorkerCommand("php rhapsody queue:work --tries=3")));
+    Eq("-r|echo 1;", string.Join("|", Stack.ParseWorkerCommand("PHP -r \"echo 1;\"")));
+    foreach (var bad in new[] { "", "php", "node app.js", "cmd /c dir", "php a \"b", "php a\nb", "php " + new string('x', 600) })
+    { try { Stack.ParseWorkerCommand(bad); throw new Exception("should refuse: " + bad); } catch (ArgumentException) { } }
+    Stack.ValidateWorkers(new[] { new SiteWorker { Name = "Queue", Command = "php rhapsody queue:work", EverySeconds = 10 } });
+    foreach (var bad in new[] { new SiteWorker { Name = "../x", Command = "php a" }, new SiteWorker { Name = "q", Command = "php a", EverySeconds = 2 }, new SiteWorker { Name = "q", Command = "php a", EverySeconds = 999999 } })
+    { try { Stack.ValidateWorkers(new[] { bad }); throw new Exception("should refuse"); } catch (ArgumentException) { } }
+    try { Stack.ValidateWorkers(new[] { new SiteWorker { Name = "q", Command = "php a" }, new SiteWorker { Name = "q", Command = "php b" } }); throw new Exception("dup"); } catch (ArgumentException) { }
+    True(Stack.IsWorkerId(Stack.WorkerId("shop", "queue")) && !Stack.IsWorkerId("redis"));
+});
+await Check("workers: spec runs the site's PHP in its folder, repeating ones go through the loop script; saved, imported off, written back", async () =>
+{
+    var paths = new ServerPaths(Path.Combine(tmpRoot, "wk")); paths.EnsureCreated();
+    using var stack = new Stack(paths, new Installer(paths, new HttpClient(new ThrowingHandler()), BundleSource.Locate(bundleDir)));
+    var proj = Path.Combine(tmpRoot, "wk-proj"); Directory.CreateDirectory(proj);
+    var site = new Site { Name = "shop", Root = proj, Php = "8.5" };
+    stack.Settings.Sites.Add(site);
+
+    var run = stack.WorkerSpec(site, new SiteWorker { Name = "echo", Command = "php artisan queue:listen", EverySeconds = 0 });
+    Eq("worker-shop--echo", run.Id); Eq(proj, run.WorkDir); Eq("artisan|queue:listen", string.Join("|", run.Args)); True(run.Exe.EndsWith("php.exe"));
+    var rep = stack.WorkerSpec(site, new SiteWorker { Name = "tick", Command = "php rhapsody schedule:run", EverySeconds = 30 });
+    True(rep.Args[0].EndsWith("loop.php") && rep.Args[1] == "30" && rep.Args[2] == "rhapsody", string.Join("|", rep.Args));
+    True(File.ReadAllText(rep.Args[0]).Contains("passthru"));
+
+    await stack.SetSiteWorkersAsync("shop", new[] { new SiteWorker { Name = "queue", Command = "php rhapsody queue:work", EverySeconds = 10, Enabled = true } });
+    Eq(1, stack.Settings.Sites[0].Workers.Count); True(stack.Settings.Sites[0].Workers[0].Enabled);
+    try { await stack.SetSiteWorkersAsync("shop", new[] { new SiteWorker { Name = "x", Command = "node x.js" } }); throw new Exception("refuse"); } catch (ArgumentException) { }
+    Eq(1, stack.Settings.Sites[0].Workers.Count);                              // a refused save changes nothing
+    try { await stack.SetSiteWorkersAsync("nope", Array.Empty<SiteWorker>()); throw new Exception("refuse"); } catch (ArgumentException) { }
+
+    var m = stack.BuildManifest(site);
+    Eq("queue", m.Workers![0].Name); Eq(10, m.Workers[0].Every);
+    var other = new Site { Name = "blog", Root = proj, Php = "8.5" };
+    var notes = stack.ApplyManifestFields(ProjectManifest.Parse(m.ToJson()), other);
+    Eq(1, other.Workers.Count); True(!other.Workers[0].Enabled, "a worker from a project file must start off");
+    True(notes.Any(n => n.Contains("queue") && n.Contains("off")), string.Join(" | ", notes));
+    other.Workers[0].Enabled = true;                                           // the person turned it on; applying the same file again keeps that
+    stack.ApplyManifestFields(ProjectManifest.Parse(m.ToJson()), other);
+    True(other.Workers[0].Enabled);
+    True(ProjectManifest.Parse("{\"workers\":[{\"name\":\"a\",\"command\":\"bash -c x\"}]}").Problems().Count == 1);
+    True(ProjectManifest.Parse("{\"services\":[\"redis\",\"postgres\"]}").Problems().Count == 1);
+    True(ProjectManifest.Parse("{\"services\":[\"redis\"],\"workers\":[{\"name\":\"a\",\"command\":\"php x\",\"every\":60}]}").Problems().Count == 0);
+});
+await Check("a site's workers can be saved over the API", async () =>
+{
+    var (code, _) = await Call(Req(HttpMethod.Put, "/api/sites/iwf/workers", new { workers = new[] { new { name = "queue", command = "php rhapsody queue:work", everySeconds = 10, enabled = true } } }));
+    Eq(HttpStatusCode.OK, code);
+    for (var i = 0; i < 50; i++) { var (_, st0) = await Call(Req(HttpMethod.Get, "/api/state")); if (!st0.GetProperty("op").GetProperty("running").GetBoolean()) break; await Task.Delay(40); }
+    var (_, st) = await Call(Req(HttpMethod.Get, "/api/state"));
+    var site = st.GetProperty("state").GetProperty("sites").EnumerateArray().First(x => x.GetProperty("name").GetString() == "iwf");
+    Eq("queue", site.GetProperty("workers")[0].GetProperty("name").GetString());
+    var (noTok, _) = await Call(Req(HttpMethod.Put, "/api/sites/iwf/workers", new { workers = Array.Empty<object>() }, token: false));
+    Eq(HttpStatusCode.Unauthorized, noTok);
 });
 await Check("DNS rebinding: a foreign Host header is never served, even with the token", async () =>
 {

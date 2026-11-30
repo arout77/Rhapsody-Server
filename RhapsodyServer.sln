@@ -15,6 +15,8 @@ Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "tools", "tools", "{9B7E4CDE
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "RhapsodyServer.Bundler", "tools\RhapsodyServer.Bundler\RhapsodyServer.Bundler.csproj", "{30D3243B-0068-4CB6-A6CB-57FDE9C476B9}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "RhapsodyServer.Host.Linux", "src\RhapsodyServer.Host.Linux\RhapsodyServer.Host.Linux.csproj", "{D7AE7942-9D44-4666-89DF-BEDD8E53E7B6}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -36,10 +38,15 @@ Global
 		{30D3243B-0068-4CB6-A6CB-57FDE9C476B9}.Debug|Any CPU.Build.0 = Debug|Any CPU
 		{30D3243B-0068-4CB6-A6CB-57FDE9C476B9}.Release|Any CPU.ActiveCfg = Release|Any CPU
 		{30D3243B-0068-4CB6-A6CB-57FDE9C476B9}.Release|Any CPU.Build.0 = Release|Any CPU
+		{D7AE7942-9D44-4666-89DF-BEDD8E53E7B6}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{D7AE7942-9D44-4666-89DF-BEDD8E53E7B6}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{D7AE7942-9D44-4666-89DF-BEDD8E53E7B6}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{D7AE7942-9D44-4666-89DF-BEDD8E53E7B6}.Release|Any CPU.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(NestedProjects) = preSolution
 		{0CA8CCB0-4347-4D59-AAFB-2FBA6D2E9351} = {EB69A2DD-D379-4527-BF48-1E995D17E64A}
 		{24E0554A-0F62-45C0-9FEE-7A2B4B7B2F48} = {0CE54FAC-4B6E-42BD-9E74-3513795707FD}
 		{30D3243B-0068-4CB6-A6CB-57FDE9C476B9} = {9B7E4CDE-6444-4456-815E-0EFDD2942661}
+		{D7AE7942-9D44-4666-89DF-BEDD8E53E7B6} = {EB69A2DD-D379-4527-BF48-1E995D17E64A}
 	EndGlobalSection
 EndGlobal
